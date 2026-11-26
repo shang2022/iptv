@@ -5,6 +5,7 @@ import anhui from '../extractors/anhui/index.js'
 import {
   ANHUI_CONFIG_API,
   ANHUI_TV_CATALOG_API,
+  ANHUI_API_CDN_BASE,
   APP_TOKEN_LIFETIME_MS,
   AUTH_KEY_TTL_MS,
   CHANNELS,
@@ -16,11 +17,14 @@ import {
   officialHlsUrl,
   officialMediaUrl,
   parseConfig,
+  apiCdnUrl,
+  configUrl,
   parseTvCatalog,
   channelConfigFromCatalog,
   tvCatalogUrl,
   TV_CATALOG_TTL_MS,
   requestManifest,
+  requestAuthKey,
   signedStreamUrl,
   upstreamHeadersFor,
   validateHls,
@@ -58,22 +62,28 @@ const channelPayload = (channel, movie = {}, meta = {}) => catalogPayload([chann
 const readChannel = (text, channel) => channelConfigFromCatalog(parseTvCatalog(text), channel)
 
 /** 记录每次请求的地址与请求头，按路径回放配置接口、电视栏目与清单。 */
-function fakeUpstream({ manifestStatuses = [], configPayload = CONFIG_PAYLOAD, channelConfig = () => ({}), channelMeta = () => ({}) } = {}) {
+function fakeUpstream({ manifestStatuses = [], configPayload = CONFIG_PAYLOAD, channelConfig = () => ({}), channelMeta = () => ({}), apiStatuses = {}, cdnStatuses = {} } = {}) {
   const calls = []
   let sequence = 100
   const fetchImpl = async (url, options = {}) => {
     calls.push({ url: String(url), headers: options.headers || {} })
-    if (String(url).startsWith(ANHUI_CONFIG_API)) return response(configPayload, 200, { 'content-type': 'application/json' })
-    if (String(url).startsWith(ANHUI_TV_CATALOG_API)) {
-      return response(catalogPayload(CHANNELS.map(channel => channelRecord(channel, channelConfig(channel), channelMeta(channel)))))
+    const cdn = String(url).startsWith(ANHUI_API_CDN_BASE)
+    const api = String(url).startsWith(ANHUI_CONFIG_API) || String(url) === apiCdnUrl(configUrl()) ? 'key'
+      : String(url).startsWith(ANHUI_TV_CATALOG_API) || String(url) === apiCdnUrl(tvCatalogUrl()) ? 'catalog' : ''
+    if (api) {
+      const status = (cdn ? cdnStatuses : apiStatuses)[api] ?? 200
+      if (status !== 200) return response('configuration unavailable', status)
+      return response(api === 'key' ? configPayload
+        : catalogPayload(CHANNELS.map(channel => channelRecord(channel, channelConfig(channel), channelMeta(channel)))),
+      200, { 'content-type': 'application/json' })
     }
     if (/\/live\/\/[a-z\d]+\.m3u8\?txSecret=/.test(String(url))) {
-      // 三个 CDN 的标识不能混用；卫视新源拒绝 ijkplayer，须用 App 内置 FFmpeg 的 Lavf。
+      // App 媒体域名使用内置 FFmpeg 的 Lavf；旧源仍用 Chrome。
       const host = new URL(url).hostname
       const userAgent = options.headers?.['User-Agent'] || ''
-      const accepted = host === 'live.ahcartv.dev.geek-zoo.cn'
+      const accepted = ['seclive.ahsx.ahtv.cn', 'live.ahcartv.dev.geek-zoo.cn', 'dlbimve.ahsx.ahtv.cn', 'future-edge.ahsx.ahtv.cn'].includes(host)
         ? userAgent === 'Lavf/58.12.100'
-        : host === 'seclive.ahsx.ahtv.cn' ? userAgent === 'ijkplayer' : /Chrome\//.test(userAgent)
+        : /Chrome\//.test(userAgent)
       if (!accepted
           || Object.keys(options.headers || {}).some(key => /^(referer|origin)$/i.test(key))) {
         return response('ua rejected', 403)
@@ -84,7 +94,7 @@ function fakeUpstream({ manifestStatuses = [], configPayload = CONFIG_PAYLOAD, c
     }
     throw new Error(`unexpected fetch ${url}`)
   }
-  return { calls, fetchImpl, configCalls: () => calls.filter(call => call.url.startsWith(ANHUI_CONFIG_API)), catalogCalls: () => calls.filter(call => call.url.startsWith(ANHUI_TV_CATALOG_API)), manifestCalls: () => calls.filter(call => call.url.includes('.m3u8')) }
+  return { calls, fetchImpl, configCalls: () => calls.filter(call => call.url.startsWith(ANHUI_CONFIG_API)), catalogCalls: () => calls.filter(call => call.url.startsWith(ANHUI_TV_CATALOG_API)), cdnCalls: () => calls.filter(call => call.url.startsWith(ANHUI_API_CDN_BASE)), manifestCalls: () => calls.filter(call => call.url.includes('.m3u8')) }
 }
 
 console.log('安徽广电模块测试')
@@ -142,6 +152,81 @@ check('解码官方 App 加密配置，并兼容明文配置', () => {
   assert.throws(() => parseConfig(JSON.stringify({ state: true, data: { is_encrypt: 0, key: '[]' } })), /密钥配置/)
 })
 
+check('官方 CDN 地址与实测配置一致，参数顺序与 App 临时签名不改变缓存文件名', () => {
+  assert.equal(apiCdnUrl(configUrl()), ANHUI_API_CDN_BASE + 'api/config-other-encrypt/a480736a9da0921dd8f3dec438c65d29.json')
+  assert.equal(apiCdnUrl(tvCatalogUrl()), ANHUI_API_CDN_BASE + 'api/content/list/15/234762e5cc4430e235d7c89cabb993b8.json')
+  const reordered = new URL(configUrl())
+  reordered.search = new URLSearchParams([...reordered.searchParams].reverse()).toString()
+  for (const key of ['t', 'sign-timestamp', 'sign-guid', 'sign-re']) reordered.searchParams.set(key, 'temporary')
+  assert.equal(apiCdnUrl(reordered.href), apiCdnUrl(configUrl()))
+  for (const url of ['https://evil.example/api/appapi/api/config-other-encrypt',
+    'https://console.ahsx.ahtv.cn/api/appapi/api/other', configUrl() + '#fragment',
+    configUrl().replace('https://', 'https://user:pw@')]) assert.throws(() => apiCdnUrl(url), /备用接口引用无效/)
+  assert.throws(() => officialMediaUrl(apiCdnUrl(configUrl())), /非官方/)
+})
+
+await checkAsync('主接口 403/503 时七路共享官方 CDN 备用配置，媒体仍按原链路解析', async () => {
+  const upstream = fakeUpstream({ apiStatuses: { key: 403, catalog: 503 } })
+  const resolver = createResolver({ fetchImpl: upstream.fetchImpl })
+  const results = await Promise.all(CHANNELS.map(channel => resolver.resolve(channel.ref)))
+  assert.ok(results.every(result => result.url), results.map(result => result.desc).join('\n'))
+  assert.equal(upstream.configCalls().length, 1)
+  assert.equal(upstream.catalogCalls().length, 1)
+  assert.equal(upstream.cdnCalls().length, 2)
+  assert.equal(upstream.manifestCalls().length, 7)
+  assert.ok(upstream.cdnCalls().every(call => !new URL(call.url).search && call.headers.Accept === 'application/json'))
+  for (const apiStatuses of [{ key: 403 }, { catalog: 403 }]) {
+    const single = fakeUpstream({ apiStatuses })
+    assert.ok((await createResolver({ fetchImpl: single.fetchImpl }).resolve(CHANNELS[0].ref)).url)
+    assert.equal(single.cdnCalls().length, 1, '正常的另一接口不应额外请求 CDN')
+  }
+})
+
+await checkAsync('主备都失败时保留两段错误，不循环重试或返回固定直播地址', async () => {
+  const upstream = fakeUpstream({ apiStatuses: { key: 403 }, cdnStatuses: { key: 502 } })
+  const result = await createResolver({ fetchImpl: upstream.fetchImpl }).resolve(CHANNELS[0].ref)
+  assert.equal(result.url, '')
+  assert.match(result.desc, /配置接口 HTTP 403.*官方 CDN 备用接口 HTTP 502/)
+  assert.equal(upstream.configCalls().length, 1)
+  assert.equal(upstream.cdnCalls().length, 1)
+  assert.equal(upstream.manifestCalls().length, 0)
+})
+
+await checkAsync('配置入口 TLS 错误、逻辑失败与主备外域跳转都明确失败', async () => {
+  for (const initial of [() => { throw new Error('TLS certificate failure') }, () => response('{}'),
+    () => response('', 302, { location: 'https://evil.example/config' })]) {
+    const calls = []
+    await assert.rejects(requestAuthKey({ fetchImpl: async url => { calls.push(url); return initial() } }))
+    assert.equal(calls.length, 1, '非 4xx/5xx 不应启用 CDN 备用')
+  }
+  const calls = []
+  await assert.rejects(requestAuthKey({ fetchImpl: async (url, options) => {
+    calls.push(url)
+    assert.equal(options.redirect, 'manual')
+    return String(url).startsWith(ANHUI_API_CDN_BASE)
+      ? response('', 302, { location: 'https://evil.example/config' }) : response('', 403)
+  } }), /不安全的重定向/)
+  assert.equal(calls.length, 2)
+  assert.ok(calls.every(url => new URL(url).hostname !== 'evil.example'))
+})
+
+await checkAsync('主备共享同一超时预算，CDN 结果仍受密钥配置大小和结构校验约束', async () => {
+  const signals = []
+  await assert.rejects(requestAuthKey({ timeoutMs: 20, fetchImpl: async (url, options) => {
+    signals.push(options.signal)
+    if (!String(url).startsWith(ANHUI_API_CDN_BASE)) return response('', 403)
+    return new Promise((resolve, reject) => options.signal.addEventListener('abort', () =>
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }))
+  } }), error => error.name === 'AbortError')
+  assert.equal(signals.length, 2)
+  assert.equal(signals[0], signals[1])
+  for (const [body, headers, pattern] of [['{}', {}, /没有返回配置/],
+    ['too large', { 'content-length': String(512 * 1024 + 1) }, /响应过大/]]) {
+    await assert.rejects(requestAuthKey({ fetchImpl: async url => String(url).startsWith(ANHUI_API_CDN_BASE)
+      ? response(body, 200, headers) : response('', 403) }), pattern)
+  }
+})
+
 check('逐频道生成与 App 运行时完全一致的腾讯云签名', () => {
   assert.equal(signedStreamUrl('jjshtv', AUTH_KEY, SIGNING_NOW), SIGNED_STREAM)
   assert.notEqual(signedStreamUrl('ahwssx', AUTH_KEY, SIGNING_NOW), SIGNED_STREAM, '签名随 liveId 变化')
@@ -165,13 +250,22 @@ check('取址使用 App 看电视首屏栏目请求，仅提取电视组件中�
   const records = parseTvCatalog(payload)
   assert.equal(records.length, 1)
   assert.equal(channelConfigFromCatalog(records, channel).liveId, 'lailai')
-  assert.throws(() => channelConfigFromCatalog([...records, current], channel), /重复/)
-  assert.throws(() => channelConfigFromCatalog(records, CHANNELS[1]), /缺少/)
+  assert.throws(() => channelConfigFromCatalog([...records, current], channel), /重复频道（安徽卫视）/)
+  assert.throws(() => channelConfigFromCatalog(records, CHANNELS[1]), /缺少频道配置（经济生活）/)
   for (const invalid of ['<html>WAF</html>', JSON.stringify({ state: false, data: { components: [] } }),
     JSON.stringify({ state: true, data: { components: [{ widget: 132, element: null }] } }),
     JSON.stringify({ state: true, data: { components: [{ widget: 127, element: [current] }] } })]) {
     assert.throws(() => parseTvCatalog(invalid), /栏目|电视组件/)
   }
+})
+
+check('电视栏目夹有空组件时仍解析完整的频道列表，仅有空组件时明确失败', () => {
+  const records = CHANNELS.map(channel => channelRecord(channel))
+  const empty = [{ widget: 132 }, { widget: 132, element: null }]
+  const catalog = components => JSON.stringify({ state: true, data: { components } })
+  assert.deepEqual(parseTvCatalog(catalog([...empty, { widget: 132, element: records }, ...empty])), records)
+  assert.throws(() => parseTvCatalog(catalog(empty)), /没有返回已收录的电视频道/)
+  assert.throws(() => parseTvCatalog(catalog([{ widget: 132, element: {} }])), /没有返回频道列表/)
 })
 
 check('官方栏目决定当前域名与流 ID，校验频道身份、发布状态与免费权限', () => {
@@ -241,8 +335,8 @@ check('只放行官方媒体域名，拒绝下线占位与外域', () => {
 check('上游请求头只带对应 CDN 的客户端标识，不带 Referer 或 Origin', () => {
   assert.deepEqual(upstreamHeadersFor(SIGNED_STREAM), { 'User-Agent': MEDIA_USER_AGENT })
   assert.match(MEDIA_USER_AGENT, /^Mozilla\/5\.0 .*Chrome\//)
-  assert.deepEqual(upstreamHeadersFor('https://seclive.ahsx.ahtv.cn/live/x.ts'), { 'User-Agent': 'ijkplayer' })
-  assert.deepEqual(upstreamHeadersFor('http://seclive.ahsx.ahtv.cn/live/x.ts'), { 'User-Agent': 'ijkplayer' })
+  assert.deepEqual(upstreamHeadersFor('https://seclive.ahsx.ahtv.cn/live/x.ts'), { 'User-Agent': 'Lavf/58.12.100' })
+  assert.deepEqual(upstreamHeadersFor('http://seclive.ahsx.ahtv.cn/live/x.ts'), { 'User-Agent': 'Lavf/58.12.100' })
   assert.deepEqual(upstreamHeadersFor('https://live.ahcartv.dev.geek-zoo.cn/live/x.ts'), { 'User-Agent': 'Lavf/58.12.100' })
   assert.throws(() => upstreamHeadersFor('https://evil.example/segment.ts'), /非官方/)
   const manifest = mediaManifest(1)
@@ -308,22 +402,95 @@ await checkAsync('源被拒后重新读取官方配置，卫视换域名与流 I
   migrated = true
   const current = await resolver.resolve('anhui-ahwssx')
   assert.match(current.url, /^https:\/\/seclive\.ahsx\.ahtv\.cn\/live\/\/lailai\.m3u8/)
-  assert.deepEqual(current.upstreamHeaders(current.url), { 'User-Agent': 'ijkplayer' })
+  assert.deepEqual(current.upstreamHeaders(current.url), { 'User-Agent': 'Lavf/58.12.100' })
   assert.equal(upstream.catalogCalls().length, 2)
 })
 
-await checkAsync('卫视迁到 App 新域名后动态读取流 ID，清单与分片沿用原频道引用', async () => {
-  const domain = 'https://live.ahcartv.dev.geek-zoo.cn/live/'
-  const upstream = fakeUpstream({ channelConfig: channel => channel === CHANNELS[0]
-    ? { liveDomain: domain, liveId: '1104' } : {} })
-  const result = await createResolver({ fetchImpl: upstream.fetchImpl }).resolve('anhui-ahwssx')
-  assert.ok(result.url, result.desc)
-  assert.equal(new URL(result.url).hostname, 'live.ahcartv.dev.geek-zoo.cn')
-  assert.equal(new URL(result.url).pathname, '/live//1104.m3u8')
-  const segment = new URL('1104-1.ts', result.url).href
-  assert.equal(result.upstreamUrlTransform(segment), segment)
-  assert.deepEqual(result.upstreamHeaders(segment), { 'User-Agent': 'Lavf/58.12.100' })
-  assert.equal(upstream.catalogCalls().length, 1)
+for (const host of ['live.ahcartv.dev.geek-zoo.cn', 'dlbimve.ahsx.ahtv.cn']) {
+  await checkAsync(`卫视迁到 ${host} 后沿用原频道引用，清单与分片走 HTTPS`, async () => {
+    const domain = `https://${host}/live/`
+    const upstream = fakeUpstream({ channelConfig: channel => channel === CHANNELS[0]
+      ? { liveDomain: domain, liveId: '1104' } : {} })
+    const result = await createResolver({ fetchImpl: upstream.fetchImpl }).resolve('anhui-ahwssx')
+    assert.ok(result.url, result.desc)
+    assert.equal(new URL(result.url).hostname, host)
+    assert.equal(new URL(result.url).pathname, '/live//1104.m3u8')
+    const segment = new URL('1104-1.ts', result.url).href
+    assert.equal(result.upstreamUrlTransform(segment), segment)
+    assert.deepEqual(result.upstreamHeaders(segment), { 'User-Agent': 'Lavf/58.12.100' })
+    assert.equal(upstream.catalogCalls().length, 1)
+    assert.throws(() => officialMediaUrl(`http://${host}/live/x.ts`))
+    assert.throws(() => officialMediaUrl(`https://${host}.example.org/live/x.ts`))
+  })
+}
+
+for (const channel of CHANNELS) {
+  await checkAsync(`${channel.rawName}失效后跟随官方目录迁到新主机，其他频道仍按各自目录播放`, async () => {
+    const ref = channel.ref
+    const host = 'future-edge.ahsx.ahtv.cn'
+    const newDomain = `https://${host}/live/`
+    let migrated = false
+    const upstream = fakeUpstream({
+      channelConfig: entry => migrated && entry.ref === ref ? { liveDomain: newDomain, liveId: 'new1104' } : {},
+      manifestStatuses: [200, 410, 200],
+    })
+    const resolver = createResolver({ fetchImpl: upstream.fetchImpl })
+    assert.ok((await resolver.resolve(ref)).url)
+    migrated = true
+    const current = await resolver.resolve(ref)
+    assert.ok(current.url, current.desc)
+    assert.equal(new URL(current.url).hostname, host)
+    assert.equal(new URL(current.url).pathname, '/live//new1104.m3u8')
+    assert.equal(upstream.catalogCalls().length, 2)
+    const segment = new URL('new1104-1.ts', current.url).href
+    assert.equal(current.upstreamUrlTransform(segment), segment)
+    assert.throws(() => officialMediaUrl(segment), /非官方/)
+    assert.ok((await resolver.resolve(ref)).url, '缓存命中时保留栏目指定的主机')
+    const unaffected = await resolver.resolve(CHANNELS.find(entry => entry.ref !== ref).ref)
+    assert.ok(unaffected.url, unaffected.desc)
+    assert.throws(() => unaffected.upstreamUrlTransform(segment), /非官方/)
+    const other = 'https://other-edge.ahsx.ahtv.cn/live/x.m3u8'
+    for (const url of [other, segment.replace('https:', 'http:')]) {
+      assert.throws(() => current.upstreamUrlTransform(url), /非官方/)
+      assert.throws(() => current.upstreamHeaders(url), /非官方/)
+    }
+    assert.throws(() => validateHls(`#EXTM3U\n${other}`, current.url, host), /非官方/)
+    let calls = 0
+    await assert.rejects(requestManifest(current.url, { catalogHost: host, fetchImpl: () => {
+      calls++
+      return response('', 302, { location: other })
+    } }), /非官方/)
+    assert.equal(calls, 1)
+  })
+}
+
+check('卫视目录给出外域、非媒体服务或不安全入口时拒绝使用', () => {
+  const channel = CHANNELS[0]
+  for (const origin of ['https://edge.ahsx.ahtv.cn.example.org', 'https://127.0.0.1',
+    'http://future-edge.ahsx.ahtv.cn', 'https://future-edge.ahsx.ahtv.cn:8443',
+    'https://console.ahsx.ahtv.cn', 'https://web.ahsx.ahtv.cn', 'https://image.ahsx.ahtv.cn']) {
+    assert.throws(() => readChannel(channelPayload(channel, { liveDomain: origin + '/live/' }), channel), /非官方/)
+  }
+})
+
+await checkAsync('卫视迁回 seclive 后丢弃被拒的旧缓存，清单与分片统一使用 App 的 Lavf 标识', async () => {
+  let migrated = false
+  const upstream = fakeUpstream({ channelConfig: () => ({ liveId: '1104', liveDomain: migrated
+    ? 'https://seclive.ahsx.ahtv.cn/live/' : 'https://live.ahcartv.dev.geek-zoo.cn/live/' }) })
+  const resolver = createResolver({ fetchImpl: async (url, options) => {
+    if (migrated && new URL(url).hostname === 'live.ahcartv.dev.geek-zoo.cn') return response('', 403)
+    return upstream.fetchImpl(url, options)
+  } })
+  assert.equal(new URL((await resolver.resolve('anhui-ahwssx')).url).hostname, 'live.ahcartv.dev.geek-zoo.cn')
+  migrated = true
+  const current = await resolver.resolve('anhui-ahwssx')
+  assert.ok(current.url, current.desc)
+  assert.equal(new URL(current.url).hostname, 'seclive.ahsx.ahtv.cn')
+  assert.equal(new URL(current.url).pathname, '/live//1104.m3u8')
+  for (const url of [current.url, new URL('1104-1.ts', current.url).href]) {
+    assert.deepEqual(current.upstreamHeaders(url), { 'User-Agent': 'Lavf/58.12.100' })
+  }
+  assert.equal(upstream.catalogCalls().length, 2)
 })
 
 await checkAsync('新卫视源返回 403 时如实失败，不回退到旧流或同域 HTTP', async () => {
@@ -382,11 +549,9 @@ await checkAsync('正常 HTTPS、HTTP 403 与其他 TLS 错误不会触发 HTTP 
   assert.equal(calls.length, 1)
 })
 
-await checkAsync('官方栏目失败不回退到旧域名或固定流 ID', async () => {
-  const upstream = fakeUpstream()
-  const fetchImpl = async (url, options) => String(url).startsWith(ANHUI_TV_CATALOG_API)
-    ? response('', 503) : upstream.fetchImpl(url, options)
-  const result = await createResolver({ fetchImpl }).resolve('anhui-ahwssx')
+await checkAsync('官方主备栏目均失败时不回退到旧域名或固定流 ID', async () => {
+  const upstream = fakeUpstream({ apiStatuses: { catalog: 503 }, cdnStatuses: { catalog: 503 } })
+  const result = await createResolver({ fetchImpl: upstream.fetchImpl }).resolve('anhui-ahwssx')
   assert.equal(result.url, '')
   assert.match(result.desc, /电视栏目 HTTP 503/)
   assert.equal(upstream.manifestCalls().length, 0)
@@ -448,9 +613,8 @@ await checkAsync('签名被拒时丢弃密钥重签一次，连续失败给出�
 })
 
 await checkAsync('配置接口异常与非法引用都返回可读失败，绝不抛出', async () => {
-  const upstream = fakeUpstream()
-  const broken = await createResolver({ fetchImpl: async (url, options) => String(url).startsWith(ANHUI_CONFIG_API)
-    ? response('oops', 500) : upstream.fetchImpl(url, options) }).resolve('anhui-jjshtv')
+  const upstream = fakeUpstream({ apiStatuses: { key: 500 }, cdnStatuses: { key: 500 } })
+  const broken = await createResolver({ fetchImpl: upstream.fetchImpl }).resolve('anhui-jjshtv')
   assert.equal(broken.url, '')
   assert.match(broken.desc, /配置接口 HTTP 500/)
 

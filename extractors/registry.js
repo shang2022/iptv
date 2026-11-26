@@ -83,7 +83,11 @@
  *                                 说明和「测试」里断在代理之后的失败项按它告诉用户往代理规则里加什么
  *   streamType            string  可选；默认 hls，flv 由本机流式代理且不转码。
  *                                 FLV resolve 须返回 validateMediaUrl 校验官方调度跳转。
- *   capabilities.catchup boolean 可选；false 表示纯直播，不透传回看查询参数。
+ *   streamTypeForConfig(config) 可选；格式由用户选的模块（抖音）按生效配置返回 'hls'/'flv'。
+ *                                 只给后台卡片的「占上行」判断用；播放时仍以 resolve 返回的 streamType 为准
+ *   capabilities.catchup boolean false 表示纯直播，不透传回看查询参数。没接官方回看的模块都要写 false，
+ *                                 并给每个频道标 catchup:'none'（见下方频道字段）——订阅头带着咪咕的回看模板，
+ *                                 不标的频道会继承它。目前只有咪咕不写；scripts/test-extractors.mjs「回看声明」守门
  *   configSchema          array   字段描述，后台据此渲染表单、后端据此校验。值会进请求头的
  *                                 文本字段声明 headerValue: true，保存时去首尾空白、拦下非法字符。
  *                                 字段说明 hint 写一句话的字符串；三条以上要点写成字符串数组，
@@ -145,12 +149,14 @@
  *       capabilities.resolve 为真时必需。判断某个 ref 是不是自己的，
  *       播放请求靠它路由到模块。
  *
- *   clearResolveCache()
+ *   clearResolveCache(context?)
  *       可选。画质等参数变更后由 utils/appUtils.js 的 clearUrlCache 统一触发。
+ *       后台保存配置时传 { reason:'config', previousConfig, config }；只选择下次播放来源的模块
+ *       可据此保留在播会话。手动清缓存不传参数。未使用 context 的模块继续清理全部缓存。
  *
  *   claimsLocalPath(path) → boolean + async handleLocalRequest(ctx) → response
  *       可选成对实现。供需要把进程内媒体 Buffer 作为 HLS 输出的模块使用；普通
- *       上游 HLS 不要走这里。ctx: { path, method, headers, accessPrefix, client }，response:
+ *       上游 HLS 不要走这里。ctx: { path, method, headers, accessPrefix, client, config, selfBase }，response:
  *       { status, headers, body, dispose? }。body 支持 Buffer、字符串和 Web/Node
  *       Readable；流式媒体由 app.js 维持背压，HEAD/断连/结束时调用 dispose。
  *       app.js 仍统一负责访问鉴权与 HTTP 写出。
@@ -449,6 +455,9 @@ export function validateModule(module) {
   }
   if (module.streamType != null && !['hls', 'flv'].includes(module.streamType)) {
     throw new Error(`抓取模块 ${module.id} 的 streamType 非法`)
+  }
+  if (module.streamTypeForConfig != null && typeof module.streamTypeForConfig !== 'function') {
+    throw new Error(`抓取模块 ${module.id} 的 streamTypeForConfig 必须是函数`)
   }
   if (module.outbound != null && module.outbound !== 'proxy') {
     throw new Error(`抓取模块 ${module.id} 的 outbound 非法: ${JSON.stringify(module.outbound)}（只有 'proxy'）`)

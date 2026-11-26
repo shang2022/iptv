@@ -29,8 +29,12 @@ check('频道表固定排除购物频道，同时保留广东移动与 4K', () =
   assert.equal(channels.some(channel => /购物/.test(channel.name)), false)
   assert.ok(channels.some(channel => channel.name === '广东移动'))
   assert.ok(channels.some(channel => channel.name === '广东4K超高清'))
-  assert.ok(channels.every(channel => channel.relayHls === true))
+  assert.ok(channels.every(channel => channel.proxyHls === true && channel.relayHls === undefined))
+  // 部分分片主机拒绝 FFmpeg 默认 UA（Lavf），整个模块由服务器转发清单与分片
+  assert.equal(gdtv.channelHlsMode, 'proxy')
   assert.ok(channels.every(channel => channel.deferredRef.startsWith('gdtv-')))
+  assert.equal(gdtv.capabilities.catchup, false)
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
 })
 
 check('台标用官网频道卡的缩放版；只有总台标的经典剧、纪录片、健康用广东台台标，岭南戏曲留给内置台标', () => {
@@ -45,7 +49,7 @@ check('台标用官网频道卡的缩放版；只有总台标的经典剧、纪�
   assert.equal(channels.find(channel => channel.name === '广东卫视').logo,
     'https://img.gdtv.cn/image/202212/0.341152693165587748d6fc1c271c6514dOSS1670410407.jpg?x-oss-process=image/resize,w_400')
   assert.equal(channels.find(channel => channel.name === '岭南戏曲').logo, '', '岭南戏曲由内置台标补')
-  assert.equal(gdtv.catalogVersion, 1, '改了台标，存量缓存要在启动时重建')
+  assert.equal(gdtv.catalogVersion, 2, '改了台标或频道字段，存量缓存要在启动时重建')
 })
 
 check('频道引用和官网页面范围严格受模块白名单约束', () => {
@@ -109,7 +113,7 @@ await checkAsync('纪录片取到一次地址后 25 分钟内不再请求频道�
   assert.equal(calls, 2, '离过期 5 分钟后台换票')
 })
 
-await checkAsync('首次播放并发只取一次票，固定入口自动启用清单中继', async () => {
+await checkAsync('首次播放并发只取一次票，旧 /relay/ 与无后缀入口也改走全代理', async () => {
   let calls = 0
   let finish
   const captured = new Promise(resolve => { finish = resolve })
@@ -122,7 +126,8 @@ await checkAsync('首次播放并发只取一次票，固定入口自动启用�
   const [a, b] = await Promise.all([first, second])
   assert.equal(a.url, stream('first'))
   assert.equal(b.url, stream('first'))
-  assert.equal(a.relayHls, true)
+  assert.equal(a.proxyHls, true)
+  assert.equal(a.relayHls, undefined)
 })
 
 await checkAsync('45 秒后后台换票且不阻塞播放器，成功后切到新地址', async () => {

@@ -10,6 +10,7 @@ import { getExtractorManager, getModuleConfig } from "./extractorManager.js";
 import { omitPlayerOnlyOpts } from "./channelOpts.js";
 import { fetchUpstreamResponse } from "./hlsProxy.js";
 import { checkModuleBurst } from "./clientScanGuard.js";
+import { isLanHostHeader, proxiedPublicBase } from "./publicOrigin.js";
 import miguDanmaku from "../extractors/migu/danmaku.js";
 import { markFengshowsLiveUrls } from "../extractors/fengshows/channels.js";
 
@@ -226,6 +227,7 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
         config.groupOrder?.length > 0 ||
         config.disabledSources?.length > 0 ||    // 按档禁用源（issue #29/#68）也需触发 applyConfig
         config.hiddenRules?.length > 0 ||        // 按名字长期屏蔽（issue #123）：只配了规则、没有任何其它自定义的档也必须走 applyConfig
+        (config.keepRules?.length > 0 && config.keepRuleSources?.length > 0) ||   // 只保留匹配项：同上
         getKeywordGroupRules().length > 0 ||
         hasSourceFallbackGroups())) {
         printGrey("应用播放列表自定义配置")
@@ -243,8 +245,9 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
   // 优先使用反向代理转发的原始 host（x-forwarded-host），否则用直接请求的 host
   const forwardedHost = headers["x-forwarded-host"]?.split(",")[0]?.trim()
   const actualHost = forwardedHost || headers.host || ""
-  const actualHostName = actualHost.split(":")[0]
-  const isLocal = !forwardedHost && (actualHostName === "localhost" || actualHostName === "127.0.0.1" || actualHostName.startsWith("192.168.") || actualHostName.startsWith("10.") || actualHostName.startsWith("172."))
+  // Host 是内网地址也可能是反代改写的（Lucky 等不带 X-Forwarded-Host）：访问者来自公网且填了公网地址时
+  // 不算内网，走下面的公网地址分支，否则外网播放器拿到的频道地址是 192.168.x.x（见 utils/publicOrigin.js）
+  const isLocal = !forwardedHost && isLanHostHeader(actualHost) && !proxiedPublicBase(headers, host)
   let replaceHost
 
   if (isLocal) {
@@ -399,6 +402,8 @@ async function channel(url, urlUserId, urlToken, client, request = {}) {
       query: Object.fromEntries(new URLSearchParams(params)),
       client,
       selfBase: request.selfBase || '',
+      // 后台网页播放（app.js 的 /proxy/web.m3u8 入口）：只有自定义源的解析者用得上
+      web: request.web === true,
     })
   } catch (error) {
     // 模块契约要求 resolve 不抛。万一抛了也绝不能让异常冒出去——app.js 的

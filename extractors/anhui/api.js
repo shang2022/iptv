@@ -3,12 +3,13 @@
  *
  * 取流链路（由独立实验台 asian-live-lab/anhui-live-lab 验证后移植）：
  *   1. 公开配置接口返回 AES 加密的密钥配置，用租户 id 与固定种子的 md5 片段解出 tx_auth_key；
+ *      配置接口被 WAF 拦截时，复用 App GETBadInterceptor 的官方 CDN 备用请求规则。
  *   2. 从 App「看电视」栏目接口的 132 电视组件读取当前 liveDomain / liveId，再签名；
- *   3. 2026-10-25 官方迁至 seclive，卫视流 ID 也已变更；新域名要求 ijkplayer，旧域名用 Chrome。
+ *   3. App 媒体域名使用内置 FFmpeg 的 Lavf 标识，旧官网媒体域名使用 Chrome。
  *      seclive 的 HTTPS 证书当前不匹配，仅该域名遇到此错误时改用同域 HTTP，不关闭 TLS 校验。
  *      清单与分片使用同一标识全代理，不附加 Referer / Origin。
- *      卫视栏目现已迁至 live.ahcartv.dev.geek-zoo.cn，按 App 配置动态读取流 ID，
- *      新 CDN 使用 App 内置 FFmpeg 的 Lavf 标识；Chrome / ijkplayer 都会被拒绝。
+ *      卫视的媒体主机随 App 栏目配置迁移，2026-11-25 栏目返回 dlbimve.ahsx.ahtv.cn。
+ *      2026-11-20 seclive 也已拒绝 ijkplayer，与卫视另一域名统一使用 Lavf/58.12.100。
  *
  * 官网旧接口还会返回 8 路地址，能取到清单和分片，但画面全是「网站直播已下线，请使用安徽视讯」
  * 的占位告示，所以只收 App 这条链路；/forbid/ 路径在媒体边界里显式拒绝。
@@ -19,15 +20,16 @@ import { proxyAwareFetch } from '../../utils/systemProxy.js'
 
 export const ANHUI_CONFIG_API = 'https://console.ahsx.ahtv.cn/api/appapi/api/config-other-encrypt'
 export const ANHUI_TV_CATALOG_API = 'https://console.ahsx.ahtv.cn/api/appapi/api/content/list/15'
+// 官方 APK 的 configuration.data.host_other.cdn_app_api；仅作为这两个公开配置接口的备用。
+export const ANHUI_API_CDN_BASE = 'https://web.ahsx.ahtv.cn/facadestatic/appapi/'
 export const MEDIA_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-export const MEDIA_HOSTS = Object.freeze([
-  'live.ahsx.ahtv.cn', 'lives.ahsx.ahtv.cn', 'nrtapush.ahsx.ahtv.cn',
-  'seclive.ahsx.ahtv.cn', 'live.ahcartv.dev.geek-zoo.cn',
-])
 const SEC_LIVE_HOST = 'seclive.ahsx.ahtv.cn'
-const SATELLITE_LIVE_HOST = 'live.ahcartv.dev.geek-zoo.cn'
-const SATELLITE_MEDIA_USER_AGENT = 'Lavf/58.12.100'
+const APP_MEDIA_HOSTS = [SEC_LIVE_HOST, 'live.ahcartv.dev.geek-zoo.cn', 'dlbimve.ahsx.ahtv.cn']
+export const MEDIA_HOSTS = Object.freeze([
+  'live.ahsx.ahtv.cn', 'lives.ahsx.ahtv.cn', 'nrtapush.ahsx.ahtv.cn', ...APP_MEDIA_HOSTS,
+])
+const APP_MEDIA_USER_AGENT = 'Lavf/58.12.100'
 export const APP_TOKEN_LIFETIME_MS = 2 * 60 * 60 * 1000
 export const AUTH_KEY_TTL_MS = 15 * 60 * 1000
 export const STREAM_URL_TTL_MS = 30 * 60 * 1000
@@ -90,20 +92,25 @@ function safeUrl(raw, label) {
   }
 }
 
+// 只有官方电视目录能为当前频道指定新的安徽视讯主机。播放清单、分片和重定向不能自行增加主机。
+const APP_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ahsx\.ahtv\.cn$/
+const NON_MEDIA_HOSTS = new Set([ANHUI_CONFIG_API, ANHUI_API_CDN_BASE, LOGO_BASE].map(raw => new URL(raw).hostname))
+
 /** 只放行 App 自己的直播域名；旧官网 /forbid/ 路径是「直播已下线」占位画面，能取到清单也不能当频道。 */
-export function officialMediaUrl(raw) {
+export function officialMediaUrl(raw, catalogHost) {
   const url = safeUrl(raw, '媒体')
   const protocolAllowed = url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === SEC_LIVE_HOST)
+  const fromCatalog = url.hostname === catalogHost && APP_HOST_PATTERN.test(url.hostname) && !NON_MEDIA_HOSTS.has(url.hostname)
   if (!protocolAllowed || url.username || url.password || url.port
-      || !MEDIA_HOSTS.includes(url.hostname) || /%2f|%5c/i.test(url.pathname) || url.hash) {
+      || (!MEDIA_HOSTS.includes(url.hostname) && !fromCatalog) || /%2f|%5c/i.test(url.pathname) || url.hash) {
     throw new Error('安徽视讯返回了非官方媒体地址')
   }
   if (/^\/forbid(?:\/|$)/i.test(url.pathname)) throw new Error('安徽视讯返回了直播下线占位地址')
   return url.href
 }
 
-export function officialHlsUrl(raw) {
-  const url = new URL(officialMediaUrl(raw))
+export function officialHlsUrl(raw, catalogHost) {
+  const url = new URL(officialMediaUrl(raw, catalogHost))
   if (!/\.m3u8$/i.test(url.pathname)) throw new Error('安徽视讯返回的不是有效 HLS 入口')
   return url.href
 }
@@ -113,10 +120,10 @@ export function officialHlsUrl(raw) {
  * 加上浏览器式的 Referer / Origin / Sec-Fetch 头后清单与分片全部 403。
  * 函数形态：代理层只对函数返回的 User-Agent 放行（见 utils/hlsProxy.js）。
  */
-export function upstreamHeadersFor(raw) {
-  const url = new URL(officialMediaUrl(raw))
-  if (url.hostname === SATELLITE_LIVE_HOST) return { 'User-Agent': SATELLITE_MEDIA_USER_AGENT }
-  return { 'User-Agent': url.hostname === SEC_LIVE_HOST ? 'ijkplayer' : MEDIA_USER_AGENT }
+export function upstreamHeadersFor(raw, catalogHost) {
+  const url = new URL(officialMediaUrl(raw, catalogHost))
+  const appMedia = url.hostname === catalogHost || APP_MEDIA_HOSTS.includes(url.hostname)
+  return { 'User-Agent': appMedia ? APP_MEDIA_USER_AGENT : MEDIA_USER_AGENT }
 }
 
 function parseObject(value, label) {
@@ -180,6 +187,21 @@ export function tvCatalogUrl() {
   return url.href
 }
 
+/** App GETBadInterceptor：参数按名称排序后拼接 key=value;，排除临时签名字段，生成 CDN 文件名。 */
+export function apiCdnUrl(raw) {
+  const url = safeUrl(raw, '配置')
+  if (url.username || url.password || url.hash
+      || ![ANHUI_CONFIG_API, ANHUI_TV_CATALOG_API].includes(url.origin + url.pathname)) {
+    throw new Error('安徽官方 CDN 备用接口引用无效')
+  }
+  const transient = new Set(['t', 'sign-timestamp', 'sign-guid', 'sign-re'])
+  const params = [...new Set(url.searchParams.keys())].sort()
+    .filter(key => key && !transient.has(key))
+    .map(key => `${key}=${url.searchParams.get(key)};`).join('')
+  const path = url.pathname.slice('/api/appapi/'.length)
+  return new URL(`${path}/${md5(params)}.json`, ANHUI_API_CDN_BASE).href
+}
+
 export function parseTvCatalog(text) {
   let payload
   try { payload = JSON.parse(text) } catch { throw new Error('安徽电视栏目返回了无效 JSON') }
@@ -190,6 +212,7 @@ export function parseTvCatalog(text) {
   for (const component of components) {
     // Component132Holder 直接从 element 读取电视配置；不处理广播、纪录片或其它栏目内容。
     if (Number(component?.widget) !== 132) continue
+    if (component.element == null) continue
     if (!Array.isArray(component.element)) throw new Error('安徽电视组件没有返回频道列表')
     records.push(...component.element.filter(record => knownIds.has(String(record?.id))))
   }
@@ -199,7 +222,8 @@ export function parseTvCatalog(text) {
 
 export function channelConfigFromCatalog(records, channel) {
   const matches = records.filter(record => String(record?.id) === channel.articleId)
-  if (matches.length !== 1) throw new Error('安徽电视栏目缺少频道配置或存在重复频道')
+  if (!matches.length) throw new Error(`安徽电视栏目缺少频道配置（${channel.rawName}）`)
+  if (matches.length > 1) throw new Error(`安徽电视栏目存在重复频道（${channel.rawName}）`)
   const meta = matches[0]
   if (!meta || String(meta.id) !== channel.articleId || meta.title !== channel.rawName) {
     throw new Error('安徽电视栏目配置与请求频道不符')
@@ -215,41 +239,27 @@ export function channelConfigFromCatalog(records, channel) {
   if (String(movie.txFlag) !== '1' || !/^[a-z\d_-]{1,96}$/.test(String(movie.liveId || ''))) {
     throw new Error('安徽频道直播配置无效或签名方式已变化')
   }
-  const domain = new URL(officialMediaUrl(movie.liveDomain))
+  const domain = safeUrl(movie.liveDomain, '媒体')
+  const catalogHost = MEDIA_HOSTS.includes(domain.hostname) ? undefined : domain.hostname
+  officialMediaUrl(domain.href, catalogHost)
   if (domain.search || !/^\/(?:[a-z\d_-]+\/){0,3}(?:[a-z\d_-]+\/?)?$/i.test(domain.pathname)) {
     throw new Error('安徽频道直播目录无效')
   }
-  return { liveId: movie.liveId, liveDomain: domain.href }
+  return { liveId: movie.liveId, liveDomain: domain.href, ...(catalogHost && { catalogHost }) }
 }
 
-export async function requestTvCatalog({ timeoutMs = 15000, fetchImpl = proxyAwareFetch } = {}) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetchImpl(tvCatalogUrl(), {
-      redirect: 'manual', signal: controller.signal,
-      headers: { 'User-Agent': API_UA, Accept: 'application/json' },
-    })
-    if (REDIRECT_STATUSES.has(response.status)) {
-      await discardResponse(response)
-      throw new Error('安徽电视栏目返回了不安全的重定向')
-    }
-    if (!response.ok) {
-      await discardResponse(response)
-      throw new Error(`安徽电视栏目 HTTP ${response.status}`)
-    }
-    return parseTvCatalog(await responseText(response))
-  } finally { clearTimeout(timer) }
+export async function requestTvCatalog(options = {}) {
+  return parseTvCatalog(await requestApiText(tvCatalogUrl(), '安徽电视栏目', options))
 }
 
 /** 与 App 运行时完全一致的腾讯云直播签名：txTime 取过期时刻（秒，十六进制），txSecret = md5(key + liveId + txTime)。 */
-export function signedStreamUrl(liveId, authKey, now = Date.now(), liveDomain = `${LIVE_ORIGIN}/live/`) {
+export function signedStreamUrl(liveId, authKey, now = Date.now(), liveDomain = `${LIVE_ORIGIN}/live/`, catalogHost) {
   if (!/^[a-z\d_-]{1,96}$/.test(String(liveId || ''))) throw new Error('安徽视讯 liveId 无效')
   if (typeof authKey !== 'string' || !authKey) throw new Error('安徽视讯直播鉴权密钥无效')
   const txTime = Math.floor((Number(now) + APP_TOKEN_LIFETIME_MS) / 1000).toString(16)
   const txSecret = md5(`${authKey}${liveId}${txTime}`)
   // 与 App 一样直接在 liveDomain 后拼接斜杠，保留配置末尾斜杠带来的双斜杠。
-  return officialHlsUrl(`${liveDomain}/${liveId}.m3u8?txSecret=${txSecret}&txTime=${txTime}`)
+  return officialHlsUrl(`${liveDomain}/${liveId}.m3u8?txSecret=${txSecret}&txTime=${txTime}`, catalogHost)
 }
 
 async function discardResponse(response) {
@@ -279,28 +289,50 @@ async function responseText(response, maxBytes = MAX_RESPONSE_BYTES) {
   return Buffer.concat(chunks, total).toString('utf8')
 }
 
-export async function requestAuthKey({
+async function requestApiText(url, label, {
   timeoutMs = 15000,
   fetchImpl = proxyAwareFetch,
-} = {}) {
+} = {}, maxBytes = MAX_RESPONSE_BYTES) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetchImpl(configUrl(), {
-      redirect: 'manual',
-      signal: controller.signal,
+  async function request(target) {
+    const response = await fetchImpl(target, {
+      redirect: 'manual', signal: controller.signal,
       headers: { 'User-Agent': API_UA, Accept: 'application/json' },
     })
     if (REDIRECT_STATUSES.has(response.status)) {
       await discardResponse(response)
-      throw new Error('安徽视讯配置接口返回了不安全的重定向')
+      throw new Error(`${label}返回了不安全的重定向`)
     }
-    const text = await responseText(response, 512 * 1024)
-    if (!response.ok) throw new Error(`安徽视讯配置接口 HTTP ${response.status}`)
-    return parseConfig(text)
-  } finally {
-    clearTimeout(timer)
+    return response
   }
+  try {
+    let response = await request(url)
+    let primaryStatus
+    // 与 App 一样仅对 GET 的 4xx/5xx 尝试一次官方 CDN，不跟随跳转、不掩盖 TLS 错误。
+    if (response.status >= 400 && response.status < 600) {
+      primaryStatus = response.status
+      await discardResponse(response)
+      try {
+        response = await request(apiCdnUrl(url))
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error
+        throw new Error(`${label} HTTP ${primaryStatus}；官方 CDN 备用失败：${error?.message || error}`)
+      }
+    }
+    if (!response.ok) {
+      const status = response.status
+      await discardResponse(response)
+      throw new Error(primaryStatus
+        ? `${label} HTTP ${primaryStatus}；官方 CDN 备用接口 HTTP ${status}`
+        : `${label} HTTP ${status}`)
+    }
+    return await responseText(response, maxBytes)
+  } finally { clearTimeout(timer) }
+}
+
+export async function requestAuthKey(options = {}) {
+  return parseConfig(await requestApiText(configUrl(), '安徽视讯配置接口', options, 512 * 1024))
 }
 
 function hlsRefs(text, baseUrl) {
@@ -319,11 +351,11 @@ function hlsRefs(text, baseUrl) {
   return refs
 }
 
-export function validateHls(text, baseUrl) {
+export function validateHls(text, baseUrl, catalogHost) {
   if (typeof text !== 'string' || !text.trimStart().startsWith('#EXTM3U')) {
     throw new Error('安徽视讯上游不是 HLS 清单')
   }
-  for (const ref of hlsRefs(text, baseUrl)) officialMediaUrl(ref)
+  for (const ref of hlsRefs(text, baseUrl)) officialMediaUrl(ref, catalogHost)
   return text
 }
 
@@ -332,18 +364,19 @@ export function validateHls(text, baseUrl) {
  * 所以播放器每次轮询都必须重新拉，模块层不缓存清单文本。
  */
 export async function requestManifest(raw, {
+  catalogHost,
   timeoutMs = 15000,
   fetchImpl = proxyAwareFetch,
 } = {}) {
   const controller = new AbortController()
+  let url = officialHlsUrl(raw, catalogHost)
   const timer = setTimeout(() => controller.abort(), timeoutMs)
-  let url = officialHlsUrl(raw)
   try {
     for (let redirects = 0; redirects <= 3; redirects++) {
       let response
       try {
         response = await fetchImpl(url, {
-          redirect: 'manual', signal: controller.signal, headers: upstreamHeadersFor(url),
+          redirect: 'manual', signal: controller.signal, headers: upstreamHeadersFor(url, catalogHost),
         })
       } catch (error) {
         const target = new URL(url)
@@ -351,14 +384,14 @@ export async function requestManifest(raw, {
         if ((error?.cause?.code || error?.code) !== 'ERR_TLS_CERT_ALTNAME_INVALID'
             || target.hostname !== SEC_LIVE_HOST || target.protocol !== 'https:') throw error
         target.protocol = 'http:'
-        url = officialHlsUrl(target.href)
+        url = officialHlsUrl(target.href, catalogHost)
         continue
       }
       if (REDIRECT_STATUSES.has(response.status)) {
         const location = response.headers.get('location')
         await discardResponse(response)
         if (!location) throw new Error('安徽直播清单重定向缺少地址')
-        url = officialHlsUrl(new URL(location, url).href)
+        url = officialHlsUrl(new URL(location, url).href, catalogHost)
         continue
       }
       if (!response.ok) {
@@ -366,7 +399,7 @@ export async function requestManifest(raw, {
         throw new Error(`安徽直播清单 HTTP ${response.status}`)
       }
       const text = await responseText(response)
-      validateHls(text, url)
+      validateHls(text, url, catalogHost)
       return { text, url }
     }
     throw new Error('安徽直播清单重定向次数过多')
@@ -438,16 +471,17 @@ export function createResolver({ fetchImpl: defaultFetch = proxyAwareFetch } = {
   }
 
   // 签名两小时有效；半小时内复用同一份，避免每次轮询都换 txTime 让日志和登记表无谓抖动
-  async function streamUrlFor(channel, options) {
+  async function streamFor(channel, options) {
     const state = stateFor(options.fetchImpl)
     const now = Number(options.now ?? Date.now())
     const cached = state.streams.get(channel.ref)
-    if (cached && cached.expiresAt > now) return cached.url
+    if (cached && cached.expiresAt > now) return cached
     const [authKey, records] = await Promise.all([authKeyFor(options), catalogFor(options)])
-    const current = channelConfigFromCatalog(records, channel)
-    const url = signedStreamUrl(current.liveId, authKey, now, current.liveDomain)
-    state.streams.set(channel.ref, { url, expiresAt: now + STREAM_URL_TTL_MS })
-    return url
+    const { liveId, liveDomain, catalogHost } = channelConfigFromCatalog(records, channel)
+    const url = signedStreamUrl(liveId, authKey, now, liveDomain, catalogHost)
+    const stream = { url, catalogHost, expiresAt: now + STREAM_URL_TTL_MS }
+    state.streams.set(channel.ref, stream)
+    return stream
   }
 
   function invalidate(channel, fetchImpl) {
@@ -466,28 +500,28 @@ export function createResolver({ fetchImpl: defaultFetch = proxyAwareFetch } = {
       now: ctx.now,
     }
     try {
-      let streamUrl = await streamUrlFor(channel, options)
+      let stream = await streamFor(channel, options)
       let manifest
       try {
-        manifest = await requestManifest(streamUrl, options)
+        manifest = await requestManifest(stream.url, { ...options, catalogHost: stream.catalogHost })
       } catch (error) {
         // 密钥、域名或流 ID 变化都可能拒绝旧源：重新读配置并签名一次，再失败才放弃。
         if (error?.name === 'AbortError') throw error
         invalidate(channel, options.fetchImpl)
-        streamUrl = await streamUrlFor(channel, options)
-        manifest = await requestManifest(streamUrl, options)
+        stream = await streamFor(channel, options)
+        manifest = await requestManifest(stream.url, { ...options, catalogHost: stream.catalogHost })
       }
       // 同域 HTTP 兼容或官方跳转成功后复用实际入口，避免每次轮询重复遇到同一证书错误。
-      const cached = stateFor(options.fetchImpl).streams.get(channel.ref)
-      if (cached && cached.url === streamUrl) cached.url = manifest.url
+      stream.url = manifest.url
+      const { catalogHost } = stream
       return {
         url: manifest.url,
         desc: `${channel.name} 官方直播地址获取成功`,
         relayHls: true,
         manifestText: manifest.text,
         manifestUrl: manifest.url,
-        upstreamHeaders: upstreamHeadersFor,
-        upstreamUrlTransform: officialMediaUrl,
+        upstreamHeaders: catalogHost ? raw => upstreamHeadersFor(raw, catalogHost) : upstreamHeadersFor,
+        upstreamUrlTransform: catalogHost ? raw => officialMediaUrl(raw, catalogHost) : officialMediaUrl,
       }
     } catch (error) {
       const reason = error?.name === 'AbortError'

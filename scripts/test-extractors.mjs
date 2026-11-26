@@ -24,6 +24,7 @@ import { Readable } from 'node:stream'
 
 import { listModules, getModule, sourceIdOf, resolverFor, validateModule, proxyModules, moduleRegion, REGION_NAMES, MODULE_ID_RE, MODULE_CATEGORIES } from '../extractors/registry.js'
 import { domainSuffix, hostCoveredBy } from '../utils/outboundProxy.js'
+import { secretHint } from '../utils/secretHint.js'
 import { proxyHostsOf } from '../extractors/overseas/index.js'
 import { clearUrlCache, channel as playbackChannel } from '../utils/appUtils.js'
 import { qualityFrom } from '../utils/qualityOverride.js'
@@ -270,6 +271,16 @@ check('redactConfig 不回传 secret 明文，只回传有没有值', () => {
 
   const empty = redactConfig(bili, { sessdata: '' })
   assert.equal(empty.secretsSet.sessdata, false)
+  assert.deepEqual(empty.secretHints, {}, '没设的不给结尾')
+})
+
+check('凭据只回结尾几位：长的 4 位、中等 2 位、短的不露', () => {
+  assert.equal(redactConfig(bili, { sessdata: 'abcdefghijkl%2Cwxyz' }).secretHints.sessdata, 'wxyz')
+  assert.equal(redactConfig(bili, { sessdata: 'SECRET' }).secretHints.sessdata, '', '短凭据露几位就猜得出来')
+  assert.equal(secretHint('12345678'), '78')
+  assert.equal(secretHint('0123456789abcdef'), 'cdef')
+  assert.equal(secretHint('SESSDATA=0123456789abcdef; \n'), 'cdef', 'Cookie 结尾的分号和空白不算')
+  assert.equal(secretHint(null), '')
 })
 
 check('取值分层：已存 → 环境变量 → schema 默认', () => {
@@ -993,6 +1004,59 @@ try {
     assert.equal(typeof getModule('yangshipin').browserLoginFlow?.start, 'function')
   })
 
+  check('★ 卡片「占上行」按写盘路由数：/proxy/ 与 FLV 算转发，/relay/、直链不算；没抓过的只看模块级声明', () => {
+    const ok = { status: 'ok', lastSuccessAt: Date.now(), consecutiveFailures: 0 }
+    const manager = newManager(undefined, {
+      enabled: true,
+      modules: {
+        'bestv-fj': { config: { networkMode: 'ipv6' }, enabled: true },
+        'douyin-live': { config: { format: 'hls' }, enabled: true },
+      },
+      masterSwitchRetired: true,
+    }, {
+      modules: {
+        // 频道自己声明：厦门台全转发、其余只转清单
+        fjtv: { groups: [{ name: '福建', dataList: [
+          { name: '厦视一套', deferredRef: 'fjtv-xiamen-16', proxyHls: true },
+          { name: '福建综合', deferredRef: 'fjtv-province-665248990102917120', relayHls: true },
+          { name: '东南卫视', deferredRef: 'fjtv-province-665248966136664064', relayHls: true },
+        ] }], health: ok },
+        // 平台声明 proxy，但直链频道（没有 deferredRef）照样由播放器直连
+        jlntv: { groups: [{ name: '吉林', dataList: [
+          { name: '吉林卫视', deferredRef: 'jlntv-satellite' },
+          { name: '吉林直链', url: 'https://example.com/a.m3u8' },
+        ] }], health: ok },
+        // 直链模块：一个都不转发
+        'bilibili-live': { groups: oneGroup, health: ok },
+        // 平台路由按配置：选了 IPv6 转发就整条经服务器，频道上的旧标记不算数
+        'bestv-fj': { groups: [{ name: '百视通', dataList: [{ name: 'CCTV1', deferredRef: 'bestv-fj-165', relayHls: true }] }], health: ok },
+        // 抖音选了 HLS：本机只刷新清单
+        'douyin-live': { groups: [{ name: '抖音', dataList: [{ name: '主播', deferredRef: 'douyin-661585694546' }] }], health: ok },
+      },
+    })
+    const state = Object.fromEntries(manager.getState().modules.map(m => [m.id, m.mediaForwarding]))
+    assert.deepEqual(state.fjtv, { kind: 'some', forwarded: 1, total: 3 })
+    assert.deepEqual(state.jlntv, { kind: 'some', forwarded: 1, total: 2 })
+    assert.deepEqual(state['bilibili-live'], { kind: '', forwarded: 0, total: 1 })
+    assert.deepEqual(state['bestv-fj'], { kind: 'all', forwarded: 1, total: 1 })
+    assert.deepEqual(state['douyin-live'], { kind: '', forwarded: 0, total: 1 }, '选 HLS 不标')
+    // 没抓过：FLV 或平台路由 proxy 的按全部转发标；按频道各自声明的要抓过才知道
+    assert.equal(state.fengshows.kind, 'all', '凤凰是 FLV')
+    assert.equal(state.chongqing.kind, 'all', '重庆平台路由 proxy')
+    assert.equal(state.yangshipin.kind, '', '央视频只转清单')
+    assert.equal(state.dalian.kind, '', '大连按频道声明，没抓过不下结论')
+    // 与输出同源：标了转发的频道，写盘拿到的正是 proxyHls
+    const out = manager.getValidChannels().flatMap(group => group.dataList)
+    assert.equal(out.find(c => c.name === '吉林卫视').proxyHls, true)
+    assert.equal(out.find(c => c.name === 'CCTV1').proxyHls, true)
+    assert.equal(out.find(c => c.name === '东南卫视').proxyHls, undefined)
+
+    const flvDefault = newManager(undefined, { enabled: true, modules: {}, masterSwitchRetired: true }, {
+      modules: { 'douyin-live': { groups: [{ name: '抖音', dataList: [{ name: '主播', deferredRef: 'douyin-661585694546' }] }], health: ok } },
+    })
+    assert.equal(flvDefault.getState().modules.find(m => m.id === 'douyin-live').mediaForwarding.kind, 'all', '抖音默认 FLV 由本机转发')
+  })
+
   check('★ 要登录的模块都声明凭证失效怎么办，并能让后台提醒中心知道（ADD-CHANNELS.md「登录凭证」）', () => {
     // 凭证一定会过期：能降级就降级接着播，播不了的频道照留，两种都必须让后台提醒中心知道。
     // 新加的模块只要有 secret 字段或浏览器登录，就会被这里拦下来要求补齐。
@@ -1245,6 +1309,31 @@ try {
         }
       }
     }
+  })
+
+  check('★ 回看声明：除咪咕外每个模块都写明 capabilities.catchup: false，频道逐条标 catchup:\'none\'', () => {
+    // 订阅头带着咪咕的回看模板（catchup="append"），没标 catchup="none" 的频道都会继承；模块没写
+    // capabilities.catchup: false 的，播放时还会把 playbackbegin / playbackend 原样拼到上游地址后面。
+    // 2026-11-19 实测 23 个漏了声明的省台、城市台、景观模块：带上参数要么照回直播，要么把地址拼坏（403/404）。
+    // 真接了官方回看的模块才加进 SUPPORTS_CATCHUP
+    const SUPPORTS_CATCHUP = ['migu']
+    const undeclared = listModules()
+      .filter(module => !SUPPORTS_CATCHUP.includes(module.id) && module.capabilities?.catchup !== false)
+      .map(module => module.id)
+    assert.deepEqual(undeclared, [],
+      '这些模块没声明回看：不支持就写 capabilities.catchup: false，并给每个频道标 catchup:\'none\'')
+    for (const id of SUPPORTS_CATCHUP) assert.notEqual(getModule(id).capabilities?.catchup, false, `${id} 的回看要保留`)
+
+    // 频道那一半按目录静态看（一个目录可能出多个模块）：至少有一处给频道标 catchup:'none'，防整个模块漏掉
+    const root = new URL('../extractors/', import.meta.url)
+    // 这三个直播平台模块一直只有模块级声明、没逐条标；直播间没有节目单，这次没动
+    const ROOMS_WITHOUT_EPG = ['bilibili-live', 'douyu-live', 'huya-live']
+    const unstamped = readdirSync(root)
+      .filter(name => existsSync(new URL(`${name}/index.js`, root)))
+      .filter(dir => !SUPPORTS_CATCHUP.includes(dir) && !ROOMS_WITHOUT_EPG.includes(dir))
+      .filter(dir => !readdirSync(new URL(`${dir}/`, root)).some(file => file.endsWith('.js')
+        && /catchup: ?'none'/.test(readFileSync(new URL(`${dir}/${file}`, root), 'utf8'))))
+    assert.deepEqual(unstamped, [], '这些模块目录里没有一处给频道标 catchup:\'none\'')
   })
 
   check('★ 走代理的模块：proxyHosts 盖住模块真会连的域名——探测目标、海外频道表里的每条流和取表的 GitHub', () => {
@@ -1570,6 +1659,25 @@ try {
     const [channel] = group.dataList
     assert.equal(channel.proxyHls, true, '央视景观升级后应立即改为清单与分片全代理')
     assert.equal(channel.relayHls, false, '旧缓存中的只中转清单标记必须被覆盖')
+  })
+
+  check('输出：纯直播模块的旧频道缓存也立即标 catchup:none，咪咕不动', () => {
+    const manager = newManager()
+    // 升级前抓下的缓存：频道上还没有 catchup 字段
+    manager.cache.modules.njtv = {
+      groups: [{ name: '南京', dataList: [{ name: '南京新闻综合', url: 'https://example.com/nj.m3u8' }] }],
+      health: { status: 'ok' },
+    }
+    manager.cache.modules.migu = {
+      groups: [{ name: '央视', dataList: [{ name: 'CCTV1', deferredRef: '608807420' }] }],
+      health: { status: 'ok' },
+    }
+    const channels = manager.getValidChannels().flatMap(group => group.dataList)
+    assert.equal(channels.find(ch => ch.name === '南京新闻综合')?.catchup, 'none',
+      '旧缓存不补的话，要等下一轮抓取才不继承订阅头的回看模板')
+    const migu = channels.find(ch => ch.name === 'CCTV1')
+    assert.ok(migu, '咪咕默认开着，旧缓存照常输出')
+    assert.equal(migu.catchup, undefined, '咪咕的回看要保留')
   })
 
   check('输出：省市分组与管理卡片同名，旧缓存也立即生效', () => {
@@ -2803,6 +2911,33 @@ await checkAsync('画质覆盖：播放地址的查询参数交给模块，签�
   }
 })
 
+await checkAsync('回看声明：纯直播模块收到 playbackbegin / playbackend 不往上游地址上拼，咪咕照旧透传', async () => {
+  const query = '?playbackbegin=20261119100000&playbackend=20261119110000'
+  const resolveWith = async (id, ref, url) => {
+    const module = getModule(id)
+    const original = module.resolve
+    module.resolve = async () => ({ url })
+    try {
+      return await playbackChannel(`/${ref}${query}`, '', '')
+    } finally {
+      module.resolve = original
+    }
+  }
+  for (const [id, ref, url] of [
+    // 带签名查询串的：以前拼成 …&playbackbegin=…，上游不认、照回直播
+    ['gztv', 'gztv-3001', 'https://tencentplaywebsite.gztv.com/live/zonghes.m3u8?txSecret=abc&txTime=1a1f28cc2b1'],
+    // 不带查询串的：以前拼成 …/x.m3u8&playbackbegin=…，路径坏了，上游 403/404
+    ['gxtv', 'gxtv-gxws', 'https://hlscdn.liangtv.cn/live/abc/def.m3u8'],
+  ]) {
+    const result = await resolveWith(id, ref, url)
+    assert.equal(result.code, 302, id)
+    assert.equal(result.playURL, url, `${id} 的上游地址要原样下发`)
+  }
+  const migu = await resolveWith('migu', '608807420', 'https://hlszymgsplive.miguvideo.com/x/index.m3u8?msisdn=1&puData=abc')
+  assert.equal(migu.playURL,
+    'https://hlszymgsplive.miguvideo.com/x/index.m3u8?msisdn=1&puData=abc&playbackbegin=20261119100000&playbackend=20261119110000')
+})
+
 await checkAsync('虎牙：?quality=0 覆盖后台 2M，去掉 ratio 取原画，并与 2M 分开缓存', async () => {
   clearHuyaResolveCache()
   const config = resolveConfig(huya, {})
@@ -2947,6 +3082,7 @@ check('广西：只取官网正式频道、规范命名并排除内部/专题流
   const groups = buildGxtvGroups(rows, { includeSpecialty: true, includeCetv: true })
   assert.deepEqual(groups.map(g => g.name), ['广西电视台'])
   assert.deepEqual(groups[0].dataList.map(ch => ch.name), ['广西卫视', '广西新闻', '广西移动'])
+  assert.ok(groups[0].dataList.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
 })
 
 check('广西：HLS 字段按优先级回落，非 HLS/坏 URL 不进入播放列表', () => {
@@ -3055,6 +3191,7 @@ check('浙江：频道名规范化、deferredRef 带平台前缀并固定排除�
     ['浙江新闻', 'cztv-107'],
   ])
   assert.equal(channels[0].logo, 'https://oss/a.png', '台标升级为 HTTPS')
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.equal(channels[0].relayHls, true, '浙江清单需经本机中继，播放中才能持续换签和切 CDN')
 })
 
@@ -3215,6 +3352,7 @@ check('看看新闻：只收录官网 8 个正式上海频道，规范命名并�
   ])
   assert.equal(channels[0].deferredRef, 'kankanews-1')
   assert.equal(channels[1].logo, 'https://p.statickksmg.com/news.png')
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.ok(channels.every(channel => channel.proxyHls === true))
 })
 
@@ -3227,6 +3365,7 @@ check('看看新闻：收录上海这一刻 5 路景观直播，并区分同名�
     { id: 13974, title: '外白渡桥', play_url: 'encrypted' },
     { id: 99999, title: '临时机位', play_url: 'encrypted' },
   ])
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.deepEqual(channels.map(channel => channel.name), [
     '陆家嘴', '外滩观光平台', '魔都眼景观', '北外滩', '外白渡桥',
   ])
@@ -3437,6 +3576,7 @@ check('福建：固定输出6个动态省级与9个海博地市频道，排除�
     groups[0].dataList.map(channel => channel.name),
     ['福建综合', '东南卫视', '福建新闻', '福建文旅体育', '福建少儿', '海峡卫视'],
   )
+  assert.ok(groups.flatMap(group => group.dataList).every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.deepEqual(
     groups[1].dataList.map(channel => channel.name),
     ['福州新闻综合', '漳州新闻综合', '三明综合', '泉州新闻综合', '南平综合', '龙岩综合', '莆田新闻综合', '平潭综合', '宁德新闻综合'],
@@ -3528,6 +3668,8 @@ await checkAsync('福建：福州固定官方 HLS 逐路探测，单路失败不
   } })
   assert.deepEqual(calls, FUZHOU_CHANNELS.map(channel => channel.url))
   assert.deepEqual(result.channels.map(channel => channel.name), ['福州综合', '福州少儿'])
+  // 直链频道：播放器会把订阅头的回看参数直接接到官方地址后面，逐条关掉
+  assert.ok(result.channels.every(channel => channel.catchup === 'none'))
   assert.match(result.warnings[0], /福州生活探测失败：HTTP 503/)
   // 台标来自官网播放器频道列表的 icon，三路各不相同
   assert.ok(FUZHOU_CHANNELS.every(channel => /^https:\/\/img\.zohi\.tv\/a\/10001\/\d{6}\/[0-9a-f]{32}\.jpe?g$/.test(channel.logo)))
@@ -3547,6 +3689,7 @@ await checkAsync('福建：厦门官方接口严格选三路，探测失败只�
   })
   assert.deepEqual(result.channels.map(channel => channel.name), ['厦视一套', '厦视三套'])
   assert.ok(result.channels.every(channel => channel.proxyHls === true && /^fjtv-xiamen-/.test(channel.deferredRef)))
+  assert.ok(result.channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.match(result.warnings[0], /厦视二套探测失败：HTTP 503/)
 })
 
@@ -3637,6 +3780,7 @@ check('海南：只输出固定七套电视，保持官网顺序并拒绝身份�
   assert.deepEqual(channels.map(channel => channel.name), [
     '海南卫视', '三沙卫视', '海南自贸', '海南新闻', '海南社会与法', '海南文旅', '海南少儿',
   ])
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.deepEqual(channels.map(channel => channel.deferredRef), [
     'hnntv-13', 'hnntv-5', 'hnntv-1', 'hnntv-3', 'hnntv-4', 'hnntv-6', 'hnntv-7',
   ])
@@ -3725,6 +3869,7 @@ check('河南：只输出固定正式频道、规范名称并排除购物与 ID/
   ])
   assert.deepEqual(channels.map(channel => channel.name), ['河南卫视', '河南新闻'])
   assert.deepEqual(channels.map(channel => channel.deferredRef), ['hntv-145', 'hntv-149'])
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.ok(channels.every(channel => !channel.proxyHls && !channel.relayHls))
 })
 
@@ -3870,6 +4015,7 @@ await checkAsync('山东：九个官方频道全部加入，播放鉴权结果�
     ['山东卫视', '齐鲁频道', '山东新闻', '山东体育休闲', '山东生活', '山东综艺', '山东农科', '山东文旅', '山东少儿'],
   )
   assert.ok(result.groups[0].dataList.every(channel => !channel.proxyHls && !channel.relayHls))
+  assert.ok(result.groups[0].dataList.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
 
   const first = await resolveIqiluChannel('iqilu-qlpd', { fetchImpl, now: 1720000000123 })
   const cached = await resolveIqiluChannel('iqilu-qlpd', { fetchImpl, now: 1720000001123 })
@@ -3910,6 +4056,7 @@ check('江苏：4K 与普通频道默认全部加入且走全代理', () => {
   assert.deepEqual(channels.map(x => x.name), ['江苏卫视', '江苏卫视4K'])
   assert.equal(channels[0].deferredRef, 'jstv-670')
   assert.ok(channels.every(x => x.proxyHls === true))
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
 })
 
 await checkAsync('江苏：模块取 Bearer 频道表，缓存后播放时签名并声明防盗链请求头', async () => {
@@ -3988,6 +4135,7 @@ check('河北：官网直播稿件规范成六套频道，固定排除三佳购�
   assert.equal(channels.length, 6)
   assert.equal(channels[0].deferredRef, 'hebtv-10524916')
   assert.ok(channels.every(channel => channel.relayHls === true))
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.equal(channels[0].logo, 'https://pic.cmc.hebrts.cn/logo.png')
 })
 
@@ -4207,6 +4355,7 @@ check('深圳：固定排除购物，七套频道规范命名并全部走全代�
   assert.deepEqual(channels.map(channel => channel.name), [
     '深圳卫视4K', '深圳卫视', '深圳都市', '深圳电视剧', '深圳少儿', '深圳移动电视', '深圳国际',
   ])
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   assert.deepEqual(channels.map(channel => channel.deferredRef), [
     'sztv-24725', 'sztv-7867', 'sztv-7868', 'sztv-7880', 'sztv-7881', 'sztv-7869', 'sztv-7944',
   ])
@@ -4217,6 +4366,7 @@ await checkAsync('深圳：模块取七套官网频道，播放时换 Key 并提
   clearSztvCache()
   let catalogCalls = 0
   let keyCalls = 0
+  const calls = []
   const fetchImpl = async (requestUrl, options = {}) => {
     const url = new URL(String(requestUrl))
     if (url.hostname === 'apix.scms.sztv.com.cn') {
@@ -4225,6 +4375,12 @@ await checkAsync('深圳：模块取七套官网频道，播放时换 Key 并提
       assert.match(options.headers.Nonce, /^[0-9a-f-]{36}$/)
       return fakeResponse({ returnCode: '0000', returnDesc: '成功', returnData: sztvRows() })
     }
+    if (url.href === 'https://sztv-live.sztv.com.cn/favicon.ico') {
+      calls.push('report')
+      assert.equal(options.headers.Origin, 'https://www.sztv.com.cn')
+      return fakeResponse('')
+    }
+    calls.push('key')
     keyCalls++
     assert.equal(url.hostname, 'hls-api.sztv.com.cn')
     assert.equal(url.searchParams.get('id'), 'R77mK1v')
@@ -4243,6 +4399,7 @@ await checkAsync('深圳：模块取七套官网频道，播放时换 Key 并提
   const cached = await resolveSztvChannel('sztv-24725', { fetchImpl, now: 1720000001000 })
   assert.match(first.url, /^https:\/\/sztv-live\.sztv\.com\.cn\/R77mK1v\/500\/783Rs70\.m3u8\?sign=/)
   assert.equal(first.upstreamHeaders.Origin, 'https://www.sztv.com.cn')
+  assert.equal(first.proxyHls, true, '解析结果也必须强制代理，起播超时不能跳转 CDN 绕过缓存保护')
   assert.equal(typeof first.upstreamUrlTransform, 'function')
   assert.match(
     first.upstreamUrlTransform('https://sztv-live.sztv.com.cn/R77mK1v/500/123/456.ts'),
@@ -4251,6 +4408,27 @@ await checkAsync('深圳：模块取七套官网频道，播放时换 Key 并提
   assert.match(cached.url, /783Rs70\.m3u8/)
   assert.equal(catalogCalls, 1)
   assert.equal(keyCalls, 1)
+  // 照官网 getReport：冷起先报到再给地址，5 分钟内不重复报，播放中每满 5 分钟续报一次
+  assert.deepEqual(calls, ['key', 'report'])
+  await resolveSztvChannel('sztv-24725', { fetchImpl, now: 1720000000000 + 4 * 60 * 1000 })
+  assert.deepEqual(calls, ['key', 'report'])
+  await resolveSztvChannel('sztv-24725', { fetchImpl, now: 1720000000000 + 5 * 60 * 1000 })
+  await resolveSztvChannel('sztv-24725', { fetchImpl, now: 1720000000000 + 6 * 60 * 1000 })
+  assert.deepEqual(calls, ['key', 'report', 'report'])
+})
+
+await checkAsync('深圳：报到失败或超时不影响出地址', async () => {
+  clearSztvCache()
+  const fetchImpl = async (requestUrl) => {
+    const url = new URL(String(requestUrl))
+    if (url.hostname === 'apix.scms.sztv.com.cn') {
+      return fakeResponse({ returnCode: '0000', returnDesc: '成功', returnData: sztvRows() })
+    }
+    if (url.pathname === '/favicon.ico') throw new Error('connect ECONNRESET')
+    return fakeResponse('"nUzgzN==AM3M"')
+  }
+  const result = await resolveSztvChannel('sztv-24725', { fetchImpl, now: 1720000000000 })
+  assert.match(result.url, /^https:\/\/sztv-live\.sztv\.com\.cn\/R77mK1v\/500\/783Rs70\.m3u8\?sign=/)
 })
 
 // ---- 芒果 TV ----
@@ -4272,6 +4450,7 @@ check('芒果：固定排除快乐购，官网分类重复频道只输出一次�
   assert.equal(channels[0].deferredRef, 'mgtv-287')
   assert.equal(channels[0].logo, 'https://0img.hitv.com/jykt.jpg')
   assert.ok(channels.every(channel => channel.proxyHls === true))
+  assert.ok(channels.every(channel => channel.catchup === 'none'), '纯直播：逐条关掉订阅头的回看声明')
   // 长沙两台用长沙广电官网的频道图标，芒果以后给了图也不顶替；快乐垂钓官方没有，留空
   const logoOf = name => channels.find(channel => channel.name === name).logo
   assert.equal(logoOf('快乐垂钓'), '')

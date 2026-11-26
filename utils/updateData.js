@@ -1,7 +1,8 @@
 import { getAllChannels, updateExternalSources, updateBuiltInSources, updateExtractors, externalSourceManager } from "./channelMerger.js"
 import { getExtractorManager, getModuleConfig } from "./extractorManager.js"
 import { appendFile, appendFileSync, copyFileSync, renameFileSync, writeFile, writeFileSync } from "./fileUtil.js"
-import { updatePlaybackData } from "./playback.js"
+import { pastShanghaiDays, updatePlaybackData } from "./playback.js"
+import { createEpgHistory } from "./epgHistory.js"
 import { aggregateExternalEpg, loadOverrideKeys } from "./epgAggregator.js"
 import { appendModuleEpg } from "./moduleEpg.js"
 import { normalizeKey, logoMatchName } from "./channelNormalize.js"
@@ -10,9 +11,9 @@ import { renderOpts, needsOpts } from "./channelOpts.js"
 import { renderCatchupAttrs } from "./channelCatchup.js"
 import { hasReplaceToken } from "./replaceToken.js"
 import { catchupForProxyEntry, claimsRef as claimsCustomProxyRef } from "./customSourceProxy.js"
-import { refreshToken as enableTokenRefresh, host, pass, enableMigu, externalLogoBase, enableLogoCache } from "../config.js"
+import { refreshToken as enableTokenRefresh, host, pass, enableMigu, externalLogoBase, enableLogoCache, cctvLogoStyle } from "../config.js"
 import { finishLogoCache, hostedLogoUrl, prefetchLogos } from "./logoCache.js"
-import { packLogoUrl } from "./logoPack.js"
+import { packBackedLogoUrl, packLogoUrl } from "./logoPack.js"
 import refreshToken from "./refreshToken.js"
 import { printGreen, printRed, printYellow, printBlue } from "./colorOut.js"
 import { getDateString } from "./time.js"
@@ -27,6 +28,9 @@ const PE_CACHE_PATH = dataPath('pe-cache.json')
 
 // 本进程最近一次重新生成 playback.xml 的时间；零点后补刷据此判断今天是否已经刷过（utils/dailyEpgRefresh.js）
 let lastPlaybackBuiltAt = 0
+// 咪咕 / 央视网往日节目单的存盘（给回看用，见 utils/epgHistory.js）。放在外部节目单缓存目录下：
+// 同为可再生缓存，已在 .gitignore 与配置备份的排除范围里。
+const playbackHistory = createEpgHistory(dataPath('epg-cache/migu-history'))
 export function getLastPlaybackBuiltAt() {
   return lastPlaybackBuiltAt
 }
@@ -90,11 +94,15 @@ function localLogo(name) {
  * 本地上传的不在这里：它最优先，也不需要托管。内置台标本机直接提供、不经托管：自带的确认坏了，
  * 或还没下载成功（比如海外服务器连不上大陆图床）时就用它。库兜底只给外部 / 内置 / 抓取模块频道。
  */
-function logoCandidates(channelItem, groupName, libraryAllowed) {
+export function logoCandidates(channelItem, groupName, libraryAllowed, { hosting = enableLogoCache, style = cctvLogoStyle } = {}) {
   const candidates = []
-  const own = channelItem.pics?.highResolutionH || channelItem.logo || ''
+  // 模块官方图是透明底纯黑字 / 纯白字、内置包里做成卡片或铺过底色的（央视频的 CCTV 台标，深色界面上只剩一个红 C）：
+  // 用内置这张（卡片按后台选的样式），不再要官网原图。关了托管（menableLogoCache=false）的是要订阅里写官方原地址，照旧给原图。
+  const backed = hosting ? packBackedLogoUrl(channelItem, style) : ''
+  if (backed) candidates.push({ url: backed, from: 'pack' })
+  const own = backed ? '' : (channelItem.pics?.highResolutionH || channelItem.logo || '')
   if (own) candidates.push({ url: own, from: 'source' })
-  const packed = packLogoUrl(channelItem, groupName)
+  const packed = backed ? '' : packLogoUrl(channelItem, groupName, style)
   if (packed) candidates.push({ url: packed, from: 'pack' })
   if (libraryAllowed && externalLogoBase) {
     // 有索引就只写库里真实存在的图（issue #124）：查不到就不给这个候选，让播放器出自己的占位图，
@@ -385,7 +393,7 @@ async function updateTV(hours, options = {}) {
   let epgOverrideKeys = new Set()
   if (!regenerateOnly) {
     try {
-      epgOverrideKeys = await loadOverrideKeys()
+      epgOverrideKeys = await loadOverrideKeys({ runStartedAt: start })
     } catch (e) {
       printYellow(`「优先于官方节目单」的外部源读取失败，这些频道照常用官方节目单: ${e.message}`)
     }
@@ -477,7 +485,7 @@ async function updateTV(hours, options = {}) {
         // 刷新也一起作废（实测日志：TypeError → 更新失败）。
         try {
           // 咪咕成功写入 EPG 的频道记为「已覆盖」，外部 EPG 不再为其重复补充
-          if (await updatePlaybackData(channelItem, playbackFile)) {
+          if (await updatePlaybackData(channelItem, playbackFile, undefined, { history: playbackHistory })) {
             epgCoveredKeys.add(normalizeKey(channelItem.name))
           }
         } catch (error) {
@@ -543,6 +551,14 @@ async function updateTV(hours, options = {}) {
 
   // regenerateOnly模式下跳过playback文件生成
   if (!regenerateOnly) {
+    // 往日节目单落盘：本轮新取到的写进数据目录、滚出回看窗口的删掉。写不了（目录只读、盘满）
+    // 只是下一轮重取，本轮节目单已经带上了。
+    try {
+      const { added } = playbackHistory.flush(pastShanghaiDays())
+      if (added > 0) printGreen(`回看节目单：新存 ${added} 份往日节目单（每台每天只取一次，之后各轮直接用）`)
+    } catch (e) {
+      printYellow(`往日节目单存盘失败（不影响本轮节目单，下一轮会重取）: ${e.message}`)
+    }
     // 模块自带的官方节目单：补咪咕没覆盖的模块频道。失败不影响基础节目单。
     try {
       await appendModuleEpg(playbackFile, moduleEpgChannels, epgCoveredKeys, { skipKeys: epgOverrideKeys })
@@ -551,7 +567,8 @@ async function updateTV(hours, options = {}) {
     }
     // EPG 聚合（issue #38）：为仍未覆盖的频道，从外部 XMLTV 源补节目单。失败不影响基础节目单。
     try {
-      await aggregateExternalEpg(playbackFile, playlistChannelNames, epgCoveredKeys, { overrideKeys: epgOverrideKeys })
+      // 外部源每轮都重新下载；runStartedAt 让上面预取过的「优先于官方节目单」源本轮不再下第二次
+      await aggregateExternalEpg(playbackFile, playlistChannelNames, epgCoveredKeys, { overrideKeys: epgOverrideKeys, runStartedAt: start })
     } catch (e) {
       printYellow(`EPG 聚合失败（不影响基础节目单）: ${e.message}`)
     }
