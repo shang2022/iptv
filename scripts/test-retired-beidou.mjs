@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** 移除北斗、江门及「高校与场馆」（inst-*）：升级、备份导入不复活旧频道，其他来源仍保留。 */
+/** 移除北斗、江门、「高校与场馆」（inst-*）：升级、备份导入不复活旧频道，其他来源仍保留。 */
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -25,18 +25,21 @@ const beidouRefs = [
 ]
 const christiesRefs = ['a', 'b', 'c'].map(char => `inst-christies-${char.repeat(24)}.mp4`)
 const phillipsRefs = [`inst-phillips-${'d'.repeat(24)}.m3u8`]
+const huyaRefs = ['huya-11342412', 'huya-lpl']
 const oldRefs = [...beidouRefs, 'jiangmen-1', ...christiesRefs, ...phillipsRefs]
 const dalianRows = ['大连新闻综合', '大连生活', '大连文体'].map((name, i) => ({
   name, deferredRef: `dalian-${i + 7}`, proxyHls: true,
 }))
 const gdtvRows = [{ name: '广东卫视', deferredRef: 'gdtv-43', relayHls: true }]
-const retainedRows = [...dalianRows, ...gdtvRows]
+const huyaRows = huyaRefs.map(deferredRef => ({ name: '旧虎牙房间', deferredRef, proxyHls: true }))
+const retainedRows = [...huyaRows, ...dalianRows, ...gdtvRows]
 const oldConfig = () => ({ enabled: true, customFlag: 'preserve', modules: {
   ...Object.fromEntries(listModules().map(module => [module.id, { enabled: ['dalian', 'gdtv'].includes(module.id) }])),
   beidou: { enabled: true, config: {} },
   jiangmen: { enabled: true, config: {}, refreshMinutes: 1440 },
   'inst-christies': { enabled: true, config: {}, refreshMinutes: 60 },
   'inst-phillips': { enabled: true, config: {}, refreshMinutes: 60 },
+  'huya-live': { enabled: true, config: { topAreas: '一起看', rooms: 'lpl' }, refreshMinutes: 30 },
   dalian: { enabled: true, config: {}, refreshMinutes: 5 },
   gdtv: { enabled: true, config: {}, refreshMinutes: 1440 },
   'future-module': { enabled: false, config: { keep: 'unknown modules are not retired' } },
@@ -51,6 +54,8 @@ const oldCache = () => ({ modules: {
   'inst-phillips': { catalogVersion: 1,
     groups: [{ name: '富艺斯', dataList: phillipsRefs.map(deferredRef => ({ name: '[回放] 旧富艺斯视频', deferredRef })) }],
     health: { status: 'ok', channelCount: 1 } },
+  'huya-live': { groups: [{ name: '虎牙', dataList: huyaRows }],
+    health: { status: 'failed', channelCount: 2, lastError: '虎牙全部线路被拒', warnings: [] } },
   dalian: { groups: [{ name: '辽宁', dataList: dalianRows }], health: { status: 'ok', channelCount: 3 } },
   gdtv: { catalogVersion: getModule('gdtv').catalogVersion,
     groups: [{ name: '广东', dataList: gdtvRows }], health: { status: 'ok', channelCount: 1 } },
@@ -78,6 +83,7 @@ try {
       assert.ok(!listModules().some(module => module.id === id))
       assert.equal(getModule(id), undefined)
     }
+    for (const ref of huyaRefs) assert.equal(resolverFor(ref)?.id, 'huya-live')
     for (const ref of oldRefs) assert.equal(resolverFor(ref), null)
     const dalian = getModule('dalian')
     assert.equal(dalian.outputGroupName, '辽宁')
@@ -102,6 +108,7 @@ try {
     const storedConfig = read(manager.configPath)
     const storedCache = read(manager.cachePath)
     assert.equal(storedConfig.customFlag, 'preserve')
+    assert.deepEqual(storedConfig.modules['huya-live'], config.modules['huya-live'])
     assert.deepEqual(storedConfig.modules.dalian, config.modules.dalian)
     assert.deepEqual(storedConfig.modules.gdtv, config.modules.gdtv)
     assert.deepEqual(storedConfig.modules['future-module'], config.modules['future-module'])

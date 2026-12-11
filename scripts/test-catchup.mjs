@@ -18,11 +18,14 @@
  *  - 消毒：模式过白名单、天数只收正整数、模板含引号 / 换行 / 控制字符 / ${replace}
  *    或超长者整条拒收（订阅是不可信输入）；逗号放行，回读 interface.txt 时频道名
  *    不被属性值里的逗号切坏（issue #200）。
+ *  - 回看兼容（issue #265）：播放请求里没展开的模板参数丢掉、不再转给上游；Unix 时间戳
+ *    utc / utcend / lutc 换成北京时间 playbackbegin / playbackend；?catchup=shift 订阅把咪咕模板
+ *    换成行内 catchup="shift" catchup-days="7"，第三方模板和 none 不动，默认订阅不变。
  *
  * 运行： node scripts/test-catchup.mjs   （或 npm test）
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -33,9 +36,11 @@ process.env.menableDisplayNameUnify = 'false'
 
 const { parsePlaylistContent, ExternalSourceManager } = await import('../utils/externalSources.js')
 const { generateM3u8, parseInterfaceTxt } = await import('../utils/playlistConfig.js')
-const { parseCatchupAttrs, resolveCatchup, sanitizeCatchup, renderCatchupAttrs } = await import('../utils/channelCatchup.js')
+const { parseCatchupAttrs, resolveCatchup, sanitizeCatchup, renderCatchupAttrs, sourceCatchupDefaults, withSourceCatchup, createCatchupRenderer, HEADER_CATCHUP } = await import('../utils/channelCatchup.js')
 const { dedupeAllChannels } = await import('../utils/channelMerger.js')
-const { interfaceStr } = await import('../utils/appUtils.js')
+const { interfaceStr, channel } = await import('../utils/appUtils.js')
+const { registerRefResolver } = await import('../extractors/registry.js')
+const { normalizeCatchupParams, toShiftCatchupPlaylist, SHIFT_CATCHUP } = await import('../utils/channelCatchup.js')
 
 let passed = 0
 const check = async (name, fn) => { await fn(); passed++; console.log(`  ✅ ${name}`) }
@@ -249,6 +254,51 @@ try {
     assert.ok(out.endsWith('#EXTINF:-1 tvg-id="CCTV1" tvg-name="CCTV1" tvg-logo="http://h/l.png" group-title="央视",CCTV1\nhttp://h/c.m3u8\n'), out)
   })
 
+  await check('文件头常量与订阅头一致', () => {
+    assert.equal(`#EXTM3U x-tvg-url="\${replace}/playback.xml"${renderCatchupAttrs(HEADER_CATCHUP)}`, MIGU_HEADER)
+  })
+
+  await check('行内回看声明之后，缺的字段按文件头补写（酷9 把 none 带到后面的频道，12-04 群反馈）', () => {
+    const render = createCatchupRenderer()
+    const MIGU = HEADER_CATCHUP.catchupSource
+    // 第一条声明之前照旧不写
+    assert.equal(render({}), '')
+    assert.equal(render({ catchup: 'none' }), ' catchup="none"')
+    // 之后没写回看的：整份文件头写出来
+    assert.equal(render({}), ` catchup="append" catchup-source="${MIGU}"`)
+    // 只写了天数：补模式和咪咕模板，天数照留
+    assert.equal(render({ catchupDays: 7 }), ` catchup="append" catchup-days="7" catchup-source="${MIGU}"`)
+    // 只写了相对模板：补模式，模板用自己的
+    assert.equal(render({ catchupSource: PLAYSEEK }), ` catchup="append" catchup-source="${PLAYSEEK}"`)
+    // 自己写全了的、不拼模板的模式、none：原样
+    assert.equal(render({ catchup: 'default', catchupSource: RRSIP }), ` catchup="default" catchup-source="${RRSIP}"`)
+    assert.equal(render({ catchup: 'shift', catchupDays: 3 }), ' catchup="shift" catchup-days="3"')
+    assert.equal(render({ catchup: 'none' }), ' catchup="none"')
+    // 每份列表各用一个，互不影响
+    assert.equal(createCatchupRenderer()({}), '')
+  })
+
+  await check('生成 m3u：咪咕与央视频合并后，央视频那台下面的咪咕频道显式带回看；重生成结果不变', () => {
+    const ch = (name, extra = {}) => ({ tvgId: name, tvgName: name, logo: '', name, url: `http://h/${encodeURIComponent(name)}`, ...extra })
+    const groups = [
+      { name: '央视', channels: [ch('CCTV1'), ch('CCTV1 央视频', { catchup: 'none' }), ch('CCTV2')] },
+      { name: '卫视', channels: [ch('湖南卫视')] },
+    ]
+    const out = generateM3u8(groups)
+    const lineOf = name => out.split('\n').find(line => line.endsWith(`,${name}`))
+    assert.equal(lineOf('CCTV1'), '#EXTINF:-1 tvg-id="CCTV1" tvg-name="CCTV1" tvg-logo="" group-title="央视",CCTV1')
+    assert.match(lineOf('CCTV1 央视频'), / catchup="none" /)
+    for (const name of ['CCTV2', '湖南卫视']) {
+      assert.ok(lineOf(name).includes(` catchup="append" catchup-source="${HEADER_CATCHUP.catchupSource}" `), lineOf(name))
+    }
+    // 补写出来的属性回读后再生成，结果一字不差
+    const reparsed = parseInterfaceTxt({ content: out })
+    assert.equal(generateM3u8(reparsed.map(g => ({ name: g.name, channels: g.channels }))), out)
+    // 整份列表都没有行内声明：输出不变
+    const plain = generateM3u8([{ name: '央视', channels: [ch('CCTV1'), ch('CCTV2')] }])
+    assert.ok(plain.split('\n').filter(line => line.startsWith('#EXTINF')).every(line => !line.includes(' catchup=')), plain)
+  })
+
   await check('零回归：模块的 catchup:"none"（issue #119）输出不变', () => {
     assert.equal(renderCatchupAttrs({ catchup: 'none' }), ' catchup="none"')
     assert.equal(renderCatchupAttrs({}), '')
@@ -317,6 +367,87 @@ try {
     const ch = mgr.getValidChannels().flatMap(g => g.dataList).find(c => c.name === '回看台副本')
     assert.deepEqual(sanitizeCatchup(ch), {})
     copy.m3u8Url = 'http://h/catchup.m3u8'
+  })
+
+  // ---- 订阅源卡片上的回看模板 / 不支持回看（群反馈：浙江移动源 &playseek 与咪咕模板冲突）----
+  const MOBILE = '&playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}'
+
+  await check('源级回看：填了模板按模板推断模式，只填天数视同没设，坏模板不生效', () => {
+    assert.deepEqual(sourceCatchupDefaults({ catchupSource: MOBILE }), { catchup: 'append', catchupSource: MOBILE })
+    assert.deepEqual(sourceCatchupDefaults({ catchupSource: ` ${PLAYSEEK} `, catchupDays: 7 }), { catchup: 'append', catchupDays: 7, catchupSource: PLAYSEEK })
+    assert.deepEqual(sourceCatchupDefaults({ catchupSource: RRSIP }), { catchup: 'default', catchupSource: RRSIP })
+    // 卡片上不让选模式：手改配置写的模式也不认，免得 append 配完整网址拼出死链
+    assert.deepEqual(sourceCatchupDefaults({ catchup: 'append', catchupSource: RRSIP }), { catchup: 'default', catchupSource: RRSIP })
+    assert.deepEqual(sourceCatchupDefaults({ catchup: 'none', catchupSource: MOBILE, catchupDays: 7 }), { catchup: 'none' })
+    assert.deepEqual(sourceCatchupDefaults({ catchupDays: 7 }), {})
+    for (const bad of ['?a=1 b', '?a="1"', '?a=', '?k=${replace}', '?a=1\n#EXTINF']) {
+      assert.deepEqual(sourceCatchupDefaults({ catchupSource: bad }), {}, bad)
+    }
+    assert.deepEqual(sourceCatchupDefaults(undefined), {})
+  })
+
+  await check('源级回看：订阅没写的频道补上，订阅自己写了的保持原样', () => {
+    const src = { catchupSource: MOBILE, catchupDays: 3 }
+    assert.deepEqual(withSourceCatchup({}, src), { catchup: 'append', catchupDays: 3, catchupSource: MOBILE })
+    // 订阅只写了天数：模式和模板用卡片上的，天数以订阅为准
+    assert.deepEqual(withSourceCatchup({ catchupDays: 7 }, src), { catchup: 'append', catchupDays: 7, catchupSource: MOBILE })
+    // 订阅写了模式却没给模板：输出后要拼咪咕模板，同样换成卡片上的
+    assert.deepEqual(withSourceCatchup({ catchup: 'append' }, src), { catchup: 'append', catchupDays: 3, catchupSource: MOBILE })
+    assert.deepEqual(withSourceCatchup({ catchup: 'default' }, { catchupSource: RRSIP }), { catchup: 'default', catchupSource: RRSIP })
+    // 订阅自己写了模板 / 不用模板的模式 / none：原样
+    assert.deepEqual(withSourceCatchup({ catchup: 'append', catchupSource: PLAYSEEK }, src), { catchup: 'append', catchupSource: PLAYSEEK })
+    assert.deepEqual(withSourceCatchup({ catchupSource: PLAYSEEK }, src), { catchupSource: PLAYSEEK })
+    assert.deepEqual(withSourceCatchup({ catchup: 'shift', catchupDays: 2 }, src), { catchup: 'shift', catchupDays: 2 })
+    assert.deepEqual(withSourceCatchup({ catchup: 'none' }, src), { catchup: 'none' })
+    // 卡片上没设：与改动前一样，只清洗频道自己的
+    assert.deepEqual(withSourceCatchup({ catchupDays: 7, foo: 1 }, {}), { catchupDays: 7 })
+    assert.deepEqual(withSourceCatchup({}, { name: '无回看设置' }), {})
+  })
+
+  await check('源级回看：勾了不支持回看，订阅没写的频道标 none，写了模板的不动', () => {
+    const off = { catchup: 'none', catchupSource: MOBILE }
+    assert.deepEqual(withSourceCatchup({}, off), { catchup: 'none' })
+    assert.deepEqual(withSourceCatchup({ catchupDays: 7 }, off), { catchup: 'none' })
+    assert.deepEqual(withSourceCatchup({ catchup: 'append', catchupSource: PLAYSEEK }, off), { catchup: 'append', catchupSource: PLAYSEEK })
+  })
+
+  await check('管理器：订阅源卡片上的回看模板展开到频道，改完不用重新拉订阅', async () => {
+    mgr.sources.sources.push({
+      id: 'cu000002', name: '移动源', mode: 'subscription', enabled: true,
+      subscriptionContent: [
+        '#EXTM3U',
+        '#EXTINF:-1 group-title="移动",浙江卫视',
+        'http://zj.example/PLTV/1/224/3221/index.m3u8?fmt=ts2hls',
+        `#EXTINF:-1 catchup="append" catchup-source="${PLAYSEEK}" group-title="移动",自带模板台`,
+        'http://zj.example/own.m3u8',
+        '#EXTINF:-1 catchup-days="7" group-title="移动",只写天数台',
+        'http://zj.example/days.m3u8?a=1',
+      ].join('\n'),
+    })
+    const i2 = mgr.sources.sources.findIndex(s => s.id === 'cu000002')
+    assert.equal((await mgr.updateSubscriptionSource(i2)).success, true)
+    const pick = () => Object.fromEntries(mgr.getValidChannels().flatMap(g => g.dataList)
+      .filter(c => c.sourceId === 'ext:cu000002').map(c => [c.name, c]))
+
+    // 没设：订阅没写的照旧不长字段、继承订阅头
+    assert.equal('catchup' in pick()['浙江卫视'], false)
+
+    Object.assign(mgr.sources.sources[i2], { catchupSource: MOBILE })
+    let byName = pick()
+    assert.equal(renderCatchupAttrs(byName['浙江卫视']), ` catchup="append" catchup-source="${MOBILE}"`)
+    assert.deepEqual(sanitizeCatchup(byName['自带模板台']), { catchup: 'append', catchupSource: PLAYSEEK })
+    assert.deepEqual(sanitizeCatchup(byName['只写天数台']), { catchup: 'append', catchupDays: 7, catchupSource: MOBILE })
+    // 订阅源对象上的字段只作用于自己的频道，同一份配置里的其它订阅不受影响
+    assert.equal('catchupSource' in mgr.getValidChannels().flatMap(g => g.dataList).find(c => c.name === '普通台'), false)
+
+    mgr.sources.sources[i2].catchup = 'none'
+    byName = pick()
+    assert.equal(renderCatchupAttrs(byName['浙江卫视']), ' catchup="none"')
+    assert.deepEqual(sanitizeCatchup(byName['自带模板台']), { catchup: 'append', catchupSource: PLAYSEEK })
+
+    delete mgr.sources.sources[i2].catchup
+    delete mgr.sources.sources[i2].catchupSource
+    assert.equal('catchup' in pick()['浙江卫视'], false)
   })
 
   await check('组内去重：留下的那条没声明回看时，接过被去掉那条的声明；已有声明的不覆盖', () => {
@@ -404,15 +535,135 @@ try {
         assert.ok(extinf('回看台').includes(` catchup="append" catchup-days="7" catchup-source="${PLAYSEEK}" `), extinf('回看台'))
         assert.ok(extinf('广东卫视').includes(` catchup="default" catchup-days="7" catchup-source="${RRSIP}" `), extinf('广东卫视'))
         assert.ok(extinf('Day2,小组赛')?.includes('tvg-name="Day2,小组赛"'), '频道名带逗号的台不丢')
-        assert.ok(!/catchup/.test(extinf('普通台')), '没声明的频道照旧继承订阅头')
         assert.ok(extinf('CCTV1').includes(' catchup="none" '))
-        assert.ok(!/catchup/.test(extinf('CCTV2')))
+        if (profile === 'renamed') {
+          // 重生成时按配置档排好的顺序：第一条行内声明之前照旧不写，之后每个频道都带回看声明，
+          // 没写的把文件头那份显式写出来（酷9 会把上一行的 none 带下来）
+          const filled = ` catchup="append" catchup-source="${HEADER_CATCHUP.catchupSource}" `
+          const extinfs = lines.filter(l => l.startsWith('#EXTINF:'))
+          const first = extinfs.findIndex(l => / catchup=/.test(l))
+          assert.ok(extinfs.slice(0, first).every(l => !/ catchup=/.test(l)), out)
+          assert.ok(extinfs.slice(first).every(l => / catchup=/.test(l)), out)
+          assert.ok(extinfs.indexOf(extinf('普通台')) > first && extinf('普通台').includes(filled), extinf('普通台'))
+          if (extinfs.indexOf(extinf('CCTV2')) > first) assert.ok(extinf('CCTV2').includes(filled), extinf('CCTV2'))
+        } else {
+          // 原样直出：照这份 interface.txt 写的输出
+          assert.ok(!/catchup/.test(extinf('普通台')), '没声明的频道照旧继承订阅头')
+          assert.ok(!/catchup/.test(extinf('CCTV2')))
+        }
         assert.ok(!out.includes('source-ids='), '内部属性照旧剥离')
         if (profile === 'renamed') assert.ok(extinf('回看台').includes('group-title="第三方"'), '确实走过配置档重生成')
         assert.ok(lines.includes('http://h/catchup.m3u8'), '第三方直链不改写')
       })
     }
   }
+
+  // ---- ?catchup=shift 回看兼容版订阅（issue #265）：同一份 interface.txt ----
+  const SHIFT = ' catchup="shift" catchup-days="7"'
+  for (const profile of ['default', 'renamed']) {
+    for (const relay of ['', '1']) {
+      await check(`?catchup=shift（${profile} 档${relay ? `，relay=${relay}` : ''}）：咪咕模板换成行内 shift，第三方模板和 none 不动`, () => {
+        const out = String(interfaceStr('/m3u', { host: 'localhost:1905' }, '', '', profile, '/u/test-token', relay, 'shift').content)
+        const lines = out.split('\n')
+        const extinf = name => lines.find(l => l.startsWith('#EXTINF:') && l.endsWith(`,${name}`))
+        assert.ok(lines[0].endsWith(SHIFT) && lines[0].includes('x-tvg-url="http://localhost:1905/u/test-token/playback.xml"'), lines[0])
+        assert.ok(!out.includes('playbackbegin'), '咪咕模板一处不留')
+        // 继承文件头的频道（IPTVnator 只看频道行）和显式写了咪咕模板的频道都在行内写明 shift + 天数
+        for (const name of ['普通台', 'CCTV2', 'Day2,小组赛']) {
+          assert.ok(extinf(name).startsWith(`#EXTINF:-1${SHIFT} `), extinf(name))
+          assert.equal(extinf(name).match(/ catchup=/g).length, 1, extinf(name))
+        }
+        assert.ok(extinf('回看台').includes(` catchup="append" catchup-days="7" catchup-source="${PLAYSEEK}" `), extinf('回看台'))
+        assert.ok(extinf('广东卫视').includes(` catchup="default" catchup-days="7" catchup-source="${RRSIP}" `), extinf('广东卫视'))
+        assert.ok(extinf('CCTV1').includes(' catchup="none" ') && !extinf('CCTV1').includes('shift'), extinf('CCTV1'))
+        if (relay) assert.ok(lines.includes('http://localhost:1905/u/test-token/relay/608807420.m3u8'), '与 relay 兼容版叠加')
+        assert.ok(!out.includes('source-ids='), '内部属性照旧剥离')
+      })
+    }
+  }
+
+  await check('?catchup=shift：TXT 不处理；不带参数的默认订阅逐字节不变', () => {
+    writeFileSync(join(TMP, 'interfaceTXT.txt'), '央视,#genre#\nCCTV2,${replace}/608807420\n')
+    const txt = String(interfaceStr('/txt', { host: 'localhost:1905' }, '', '', 'default', '', '', 'shift').content)
+    assert.equal(txt, '央视,#genre#\nCCTV2,http://localhost:1905/608807420\n')
+    const plain = String(interfaceStr('/m3u', { host: 'localhost:1905' }, '', '', 'default', '', '').content)
+    const other = String(interfaceStr('/m3u', { host: 'localhost:1905' }, '', '', 'default', '', '', 'bogus').content)
+    assert.equal(other, plain)
+    assert.ok(plain.split('\n')[0].includes('catchup-source="?playbackbegin='))
+  })
+
+  await check('toShiftCatchupPlaylist：只写了天数的保留天数；只写了 append 没模板的按继承咪咕处理', () => {
+    const out = toShiftCatchupPlaylist([
+      MIGU_HEADER,
+      '#EXTINF:-1 tvg-id="a" catchup-days="3" group-title="x",A',
+      'http://h/a',
+      '#EXTINF:-1 tvg-id="b" catchup="append" group-title="x",B',
+      'http://h/b',
+      '#EXTINF:-1 tvg-id="c" catchup="shift" catchup-days="2" group-title="x",C',
+      'http://h/c',
+      '#EXTINF:-1 tvg-id="d" catchup-source="?playseek=${(b)yyyyMMddHHmmss}" group-title="x",D',
+      'http://h/d',
+    ].join('\n')).split('\n')
+    assert.equal(out[1], '#EXTINF:-1 catchup="shift" catchup-days="3" tvg-id="a" group-title="x",A')
+    assert.equal(out[3], `#EXTINF:-1${SHIFT} tvg-id="b" group-title="x",B`)
+    assert.equal(out[5], '#EXTINF:-1 tvg-id="c" catchup="shift" catchup-days="2" group-title="x",C')
+    assert.equal(out[7], '#EXTINF:-1 tvg-id="d" catchup-source="?playseek=${(b)yyyyMMddHHmmss}" group-title="x",D', '自带模板没写模式：仍是第三方模板，不动')
+    assert.deepEqual(SHIFT_CATCHUP, { catchup: 'shift', catchupDays: 7 })
+  })
+
+  await check('from-the-web 列表：文件头声明不支持回看，每个频道都标 none（issue #265）', () => {
+    const channels = parsePlaylistContent(readFileSync(new URL('../from-the-web/from-the-web.m3u', import.meta.url), 'utf8'))
+    assert.ok(channels.length > 0)
+    for (const ch of channels) assert.deepEqual(sanitizeCatchup(ch), { catchup: 'none' }, ch.name)
+  })
+
+  // ---- 播放请求的回看参数（issue #265） ----
+  const NOW = Date.UTC(2026, 11, 5, 4, 0, 0)          // 北京时间 2026-12-05 12:00:00
+  const START = Date.UTC(2026, 11, 5, 1, 0, 0) / 1000 // 北京时间 09:00:00
+  await check('回看参数：shift 式 utc / lutc 换成北京时间 playbackbegin / playbackend，原参数不再转发', () => {
+    const r = normalizeCatchupParams(`utc=${START}&lutc=${START + 7200}`, NOW)
+    assert.deepEqual(r.entries, [['playbackbegin', '20261205090000'], ['playbackend', '20261205110000']])
+    assert.equal(r.converted, true)
+    // utcend 优先于 lutc；毫秒时间戳也认；其它参数原样保留
+    assert.deepEqual(normalizeCatchupParams(`quality=hd&utc=${START}000&utcend=${START + 1800}&lutc=${START + 7200}`, NOW).entries,
+      [['quality', 'hd'], ['playbackbegin', '20261205090000'], ['playbackend', '20261205093000']])
+    // 只有开始：结束取当前时间（咪咕从开始起最多给 8 小时）
+    assert.deepEqual(normalizeCatchupParams(`utc=${START}`, NOW).entries, [['playbackbegin', '20261205090000'], ['playbackend', '20261205120000']])
+    // 跨日：北京时间按 UTC+8 算，不随部署机时区
+    assert.deepEqual(normalizeCatchupParams(`utc=${Date.UTC(2026, 11, 4, 16, 30, 0) / 1000}`, NOW).entries[0], ['playbackbegin', '20261205003000'])
+  })
+
+  await check('回看参数：没展开的模板丢掉（含百分号编码），本来的北京时间参数原样保留', () => {
+    const raw = normalizeCatchupParams('playbackbegin=${(b)yyyyMMddHHmmss}&playbackend=${(e)yyyyMMddHHmmss}', NOW)
+    assert.deepEqual(raw, { entries: [], dropped: ['playbackbegin', 'playbackend'], converted: false })
+    assert.deepEqual(normalizeCatchupParams('playbackbegin=%24%7B(b)yyyyMMddHHmmss%7D&utc={utc}', NOW).dropped, ['playbackbegin', 'utc'])
+    const ok = normalizeCatchupParams('playbackbegin=20261205090000&playbackend=20261205100000&utc=1', NOW)
+    assert.deepEqual(ok.entries, [['playbackbegin', '20261205090000'], ['playbackend', '20261205100000'], ['utc', '1']])
+    assert.equal(ok.converted, false)
+    // 已有北京时间开始时间就不再用 Unix 时间戳覆盖
+    assert.deepEqual(normalizeCatchupParams(`playbackbegin=20261205090000&utc=${START}`, NOW).entries,
+      [['playbackbegin', '20261205090000'], ['utc', String(START)]])
+    // 结束不晚于开始：不换，按直播
+    assert.deepEqual(normalizeCatchupParams(`utc=${START}&utcend=${START}`, NOW).entries, [])
+  })
+
+  registerRefResolver({
+    id: 'catchup-test',
+    name: '回看测试',
+    capabilities: { resolve: true },
+    claimsRef: ref => ref === 'catchup-test',
+    resolve: async () => ({ url: 'http://up.example/live.m3u8?sig=a%2Bb' }),
+  })
+  await check('channel() 外壳：Unix 时间戳换好拼给上游，没展开的模板不再转给上游，签名不被重新编码', async () => {
+    const client = { key: 'c265', tag: 'c265' }
+    const shift = await channel(`/catchup-test?utc=${START}&lutc=${START + 3600}`, '', '', client, {})
+    assert.equal(shift.code, 302)
+    assert.equal(shift.playURL, 'http://up.example/live.m3u8?sig=a%2Bb&playbackbegin=20261205090000&playbackend=20261205100000')
+    const raw = await channel('/catchup-test?playbackbegin=${(b)yyyyMMddHHmmss}&playbackend=${(e)yyyyMMddHHmmss}', '', '', client, {})
+    assert.equal(raw.playURL, 'http://up.example/live.m3u8?sig=a%2Bb', '按直播播')
+    const plain = await channel('/catchup-test?playbackbegin=20261205090000&playbackend=20261205100000', '', '', client, {})
+    assert.equal(plain.playURL, 'http://up.example/live.m3u8?sig=a%2Bb&playbackbegin=20261205090000&playbackend=20261205100000', '原有写法不变')
+  })
 
   // ---- 拼属性攻击（issue #190 审查）：模板借收尾引号冒充属性、借 source-ids 剥离凑出 ${replace} ----
   writeFileSync(join(TMP, 'interface.txt'), [

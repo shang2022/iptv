@@ -58,8 +58,10 @@ const track = (sig, { itag = '232', language = 'en', id = video, expire = expiry
 const segment = (sig, { itag = '232', language = 'en', sq = '42', id = video } = {}) =>
   `https://rr3---sn-test.googlevideo.com/videoplayback/expire/${expiry}/id/${id}.1/itag/${itag}/xtags/${language}/sq/${sq}/sig/${sig}/seg.ts`
 const field = (raw, name) => new URL(raw).pathname.split('/' + name + '/')[1]?.split('/')[0]
-async function playback() {
+async function playback({ cookieHeader = '' } = {}) {
   const state = { parses: 0, args: [], requests: [], revoked: false, status: 403, failAt: 'media', newVideo: video, missingSq: false, gate: null }
+  state.accountVersion = 0
+  state.loginNotes = []
   const api = await load('extractors/youtube-live/api.js', {
     'node:child_process': subprocess(async (_binary, args) => {
       state.parses++
@@ -70,6 +72,12 @@ async function playback() {
         formats: [{ protocol: 'm3u8_native', vcodec: 'avc1', manifest_url: master(state.parses === 1 ? 'A' : 'B') }] }) }
     }),
     'node:crypto': crypto, 'node:util': util,
+    './cookies.js': {
+      hasCookies: () => Boolean(cookieHeader), cookieVersion: 0,
+      checkCookieVersion(version) { if (version !== state.accountVersion) throw new Error('YouTube 账号已变更') },
+      hasLogin: () => /LOGIN_INFO=/.test(cookieHeader), noteLogin: (_version, valid) => { state.loginNotes.push(valid) },
+      watchCookieHeader: () => cookieHeader, withCookieFile: run => run(cookieHeader ? ['--cookies','/mock/private-jar'] : []),
+    },
     './runtime.js': { ytDlpCommand: () => ({ file: '/mock/yt-dlp', args: [] }) },
     '../../utils/replaceToken.js': { hasReplaceToken }, '../../utils/hlsTopFirst.js': { topVariantFirst },
     '../../utils/hlsProxy.js': { fetchUpstreamResponse },
@@ -77,7 +85,8 @@ async function playback() {
       outboundProxyKey: () => 'direct', outboundProxyUrl: () => '', ytDlpProxyArg: () => '',
       outboundFetch: async (raw, options) => {
         state.requests.push({ raw, options })
-        if (state.networkError) throw Object.assign(new Error('fetch failed'), { cause: { code:'ECONNREFUSED' } })
+        if (state.networkError) throw Object.assign(new Error('fetch failed'), { cause: { code:state.networkError === true ? 'ECONNREFUSED' : state.networkError } })
+        if (raw.startsWith('https://www.youtube.com/') && state.watchPage) return new Response(state.watchPage.html, { headers:state.watchPage.headers })
         if (raw.startsWith('https://www.youtube.com/')) return new Response('upstream error', { status:state.watchStatus || 403 })
         const sig = field(raw, 'sig')
         const isMaster = raw.includes('/hls_variant/')
@@ -106,6 +115,53 @@ async function playback() {
   state.requests.length = 0
   return { api, state, fetch, item, config }
 }
+
+await check('watch pages use the account; old proxy URLs stop before any upstream request on account change', async () => {
+  const h = await playback({ cookieHeader:'SID=fixture' })
+  await assert.rejects(h.api.inspectEvent('https://youtu.be/' + video))
+  const watch = h.state.requests.at(-1)
+  assert.equal(watch.options.headers.Cookie, 'SID=fixture')
+  assert.equal(watch.options.redirect, 'error')
+  const resolved = await h.api.resolve(h.api.refOf(h.item), { config:h.config })
+  assert.ok(resolved.url)
+  assert.ok(h.state.args.every(args => args.includes('--cookies /mock/private-jar') && !args.includes('SID=')))
+  assert.ok(!Object.keys(resolved.upstreamHeaders(track('A'))).some(key => key.toLowerCase() === 'cookie'))
+  h.state.accountVersion++
+  const before = h.state.requests.length
+  for (const expire of [1,expiry]) {
+    await assert.rejects(h.fetch(track('A', {expire}), { upstreamHeaders:resolved.upstreamHeaders }), /账号已变更/)
+  }
+  assert.equal(h.state.requests.length, before)
+})
+
+await check('a watch page tells whether YouTube still accepts the login; failures and anonymous jars say nothing', async () => {
+  // 官网不认登录状态时照常回 200，用 Set-Cookie 把 LOGIN_INFO 清掉（2026-12-04 用乱填的 Cookie 实测的回应）
+  const cleared = new Headers()
+  for (const cookie of ['YSC=x; Domain=.youtube.com; Path=/', 'LOGIN_INFO=; Domain=.youtube.com; Expires=Sat, 09-Mar-2024 15:16:14 GMT; Path=/',
+    'SID=; Domain=.youtube.com; Expires=Sat, 09-Mar-2024 15:16:14 GMT; Path=/']) cleared.append('set-cookie', cookie)
+  const page = loggedIn => `<html><script>ytcfg.set({"LOGGED_IN":${loggedIn}});</script></html>`
+  const read = async (h, watchPage) => { h.state.watchPage = watchPage; await h.api.inspectEvent('https://youtu.be/' + video).catch(() => {}) }
+
+  const signed = await playback({ cookieHeader:'SID=fixture; LOGIN_INFO=fixture' })
+  assert.deepEqual(signed.state.loginNotes, [true], '准备阶段那次 yt-dlp 解析成功、没报 Cookie 失效 = 还认')
+  signed.state.loginNotes.length = 0
+  await read(signed, null)
+  assert.deepEqual(signed.state.loginNotes, [], 'HTTP 403 说明不了账号的事')
+  signed.state.networkError = true
+  await read(signed, null)
+  assert.deepEqual(signed.state.loginNotes, [], '连不上同样不下结论')
+  signed.state.networkError = false
+  await read(signed, { html:page(false), headers:cleared })
+  assert.deepEqual(signed.state.loginNotes, [false], '清掉 LOGIN_INFO = 不认了')
+  await read(signed, { html:page(true), headers:{ 'set-cookie':'YSC=x; Domain=.youtube.com; Path=/' } })
+  assert.deepEqual(signed.state.loginNotes, [false, true], '页面写着已登录 = 还认')
+  await read(signed, { html:page(false), headers:{} })
+  assert.deepEqual(signed.state.loginNotes, [false, true], '两样都没看到，不下结论')
+
+  const anonymous = await playback({ cookieHeader:'SID=fixture' })
+  await read(anonymous, { html:page(false), headers:cleared })
+  assert.deepEqual(anonymous.state.loginNotes, [], '没带登录 Cookie 的请求不评判账号')
+})
 
 for (const status of [401, 403, 410]) await check(`${status} on a cached rendition renews its session and returns media`, async () => {
   const h = await playback(); h.state.revoked = true; h.state.status = status
@@ -185,6 +241,7 @@ await check('manual playback checks surface the cause and never return signed me
     [{ liveStatus:'is_upcoming' }, 'NOT_LIVE', /未开播/],
     [{ liveStatus:'was_live' }, 'LIVE_ENDED', /已结束/],
     [{ networkError:true }, 'NETWORK_UNREACHABLE', /Google Video 视频服务器/],
+    [{ networkError:'UND_ERR_HEADERS_OVERFLOW' }, 'UPSTREAM_UNREADABLE', /Google Video 视频服务器有响应.*不是网络问题/],
     [{ revoked:true, failAt:'all' }, 'UPSTREAM_REJECTED', /HTTP 403.*不能仅凭此错误判断需要登录/],
   ]) {
     const h = await playback()
@@ -206,11 +263,20 @@ await check('manual playback checks surface the cause and never return signed me
 })
 
 await check('watch-page network and HTTP failures use the same classifications', async () => {
-  for (const [changes, code] of [[{networkError:true},'NETWORK_UNREACHABLE'], [{watchStatus:429},'RATE_LIMITED'], [{watchStatus:403},'UPSTREAM_REJECTED']]) {
+  for (const [changes, code] of [[{networkError:true},'NETWORK_UNREACHABLE'], [{watchStatus:429},'RATE_LIMITED'], [{watchStatus:403},'UPSTREAM_REJECTED'],
+    [{networkError:'UND_ERR_HEADERS_OVERFLOW'},'UPSTREAM_UNREADABLE'], [{networkError:'HPE_INVALID_HEADER_TOKEN'},'UPSTREAM_UNREADABLE']]) {
     const h = await playback()
     Object.assign(h.state, changes)
     await assert.rejects(h.api.inspectEvent('https://www.youtube.com/watch?v=' + video), error => error.reasonCode === code)
   }
+  // issue #257：答复读不了不是网络不通，不能叫用户去查代理
+  const h = await playback()
+  h.state.networkError = 'UND_ERR_HEADERS_OVERFLOW'
+  await assert.rejects(h.api.inspectEvent('https://www.youtube.com/watch?v=' + video), error => {
+    assert.match(error.message, /YouTube有响应.*UND_ERR_HEADERS_OVERFLOW.*不是网络问题/)
+    assert.doesNotMatch(error.message, /网络不通|网络代理/)
+    return true
+  })
 })
 
 const harnesses = []
@@ -318,6 +384,7 @@ async function adminRuntime(extractorPost) {
   const admin = readFileSync(new URL('web/admin.html', root), 'utf8')
   const source = admin.match(/^ {8}function initYouTubeSubscriptions\([^]*?^ {8}\}/m)[0]
   const elements = Object.fromEntries(['youtubeInput','youtubeEvents','youtubeInspect','youtubeAdd',
+    'youtubeCookieFile','youtubeCookieImport','youtubeCookieClear','youtubeCookieState','youtubeCookieFeedback','youtubeEnded',
     'youtubeRuntimeText','youtubeRuntimeCheck','youtubeRuntimeUpdate'].map(id => [id, {isConnected:true,hidden:true}]))
   const context = vm.createContext({ document: {getElementById:id=>elements[id],querySelectorAll:()=>[]}, extractorPost })
   vm.runInContext(source + '\ninitYouTubeSubscriptions()', context)
@@ -359,6 +426,7 @@ await check('admin lists every event with its own 订阅此场 that pins that ev
     append(...items) { for (const item of items) typeof item === 'string' ? this.textContent += item : this.children.push(item) },
     replaceChildren() { this.children = []; this.textContent = '' } })
   const elements = Object.fromEntries(['youtubeInput','youtubeEvents','youtubeInspect','youtubeAdd',
+    'youtubeCookieFile','youtubeCookieImport','youtubeCookieClear','youtubeCookieState','youtubeCookieFeedback','youtubeEnded',
     'youtubeRuntimeText','youtubeRuntimeCheck','youtubeRuntimeUpdate'].map(id => [id, node()]))
   elements.youtubeInput.value = 'https://www.youtube.com/@SkyNews'
   elements.youtubeInput.closest = () => ({ querySelectorAll: () => [] })
@@ -368,12 +436,14 @@ await check('admin lists every event with its own 订阅此场 that pins that ev
   checkButton.parentElement = { querySelector: () => feedback }
   const checking = deferred()
   let checkResult = { success:false, reasonCode:'BOT_CHECK', message:'出口被拦：请检查网络出口' }
+  let cookieRejected = ''
   elements.youtubeInput.closest = () => ({ querySelectorAll: () => [checkButton] })
   const live = (videoId, name, status = 'is_live') => ({ channelId: 'UCoMdktPbSTixAyNGwb-UYkQ', videoId, name, status, url: 'https://www.youtube.com/watch?v=' + videoId })
   const extractorPost = async body => {
     posts.push(body)
     if (body.action === 'youtubeRuntime') return { success: true, version: '2026.10.26', managed: true }
     if (body.action === 'youtubeCheck') { await checking.promise; return checkResult }
+    if (body.action === 'youtubeCookies') return { success: true, configured: true, rejected: cookieRejected }
     if (body.action === 'youtubeInspect') return { success: true, item: { channelId: 'UCoMdktPbSTixAyNGwb-UYkQ', name: 'Sky News' },
       events: [live('aaaaaaaaaaa', 'Sky News Live'), live('bbbbbbbbbbb', 'Sky News Ukraine'), live('ccccccccccc', 'Press conference', 'is_upcoming')] }
     return { success: true }
@@ -383,11 +453,13 @@ await check('admin lists every event with its own 订阅此场 that pins that ev
   vm.runInContext(source + '\ninitYouTubeSubscriptions()', context)
   await new Promise(setImmediate)
   await elements.youtubeInspect.onclick()
-  const [heading, ...rows] = elements.youtubeEvents.children
+  // 能订的不止一场：每场前面有勾选框，后面照旧有自己的「订阅此场」
+  const [heading, ...rest] = elements.youtubeEvents.children
+  const rows = rest.slice(0, 3)
   assert.equal(heading.children[0].textContent, '关注此频道')
-  assert.deepEqual(rows.map(row => row.textContent), ['直播中 · Sky News Live ', '直播中 · Sky News Ukraine ', '已预约 · Press conference '])
-  assert.ok(rows.every(row => row.children[0].textContent === '订阅此场'))
-  await rows[1].children[0].onclick()
+  assert.deepEqual(rows.map(row => row.children[0].textContent), [' 直播中 · Sky News Live ', ' 直播中 · Sky News Ukraine ', ' 已预约 · Press conference '])
+  assert.ok(rows.every(row => row.children[1].textContent === '订阅此场'))
+  await rows[1].children[1].onclick()
   assert.deepEqual({ ...posts.at(-1) }, { action: 'youtubeAdd', url: 'https://www.youtube.com/watch?v=bbbbbbbbbbb', pin: true })
   assert.match(applied.at(-1), /已订阅这一场/)
   await heading.children[0].onclick()
@@ -402,12 +474,184 @@ await check('admin lists every event with its own 订阅此场 that pins that ev
   await checkButton.onclick()
   assert.equal(posts.filter(p => p.action === 'youtubeCheck').length, 1, '重复点击不发起并发检查')
   checking.resolve(); await pending
-  assert.deepEqual({ ...posts.at(-1) }, { action:'youtubeCheck', ref:channelId })
+  assert.deepEqual({ ...posts.findLast(p => p.action === 'youtubeCheck') }, { action:'youtubeCheck', ref:channelId })
+  assert.deepEqual({ ...posts.at(-1) }, { action:'youtubeCookies', op:'status' }, '带账号的检查做完，再读一次账号状态')
+  await new Promise(setImmediate)
+  assert.equal(elements.youtubeCookieState.textContent, '已配置')
   assert.equal(feedback.textContent, checkResult.message, '失败原因就地显示在对应频道下方')
   assert.equal(checkButton.disabled, false)
   checkResult = { success:true, message:'当前直播的播放入口可访问' }
+  cookieRejected = 'YouTube 账号 Cookie 已失效'
   await checkButton.onclick()
   assert.equal(feedback.textContent, checkResult.message)
+  await new Promise(setImmediate)
+  assert.match(elements.youtubeCookieState.textContent, /Cookie 已失效/, '这次检查发现 Cookie 失效，徽标马上跟着变')
   assert.equal(applied.length, before, '只读检查不刷新或覆盖订阅配置')
+})
+
+// 后台 YouTube 面板：真实的 initYouTubeSubscriptions + 假页面。订阅成功会整块重绘（applyExtractorResult），
+// 这里照样换一套新元素再跑一遍初始化，才测得到「重绘之后结果还在不在」。
+function adminPanel(respond, { pinned = [], redraws = true } = {}) {
+  const admin = readFileSync(new URL('web/admin.html', root), 'utf8')
+  const source = admin.match(/^ {8}function initYouTubeSubscriptions\([^]*?^ {8}\}/m)[0]
+  const node = () => ({ children: [], textContent: '', isConnected: true, hidden: true,
+    append(...items) { for (const item of items) typeof item === 'string' ? this.textContent += item : this.children.push(item) },
+    replaceChildren() { this.children = []; this.textContent = '' } })
+  const ids = ['youtubeInput','youtubeEvents','youtubeInspect','youtubeAdd',
+    'youtubeCookieFile','youtubeCookieImport','youtubeCookieClear','youtubeCookieState','youtubeCookieFeedback','youtubeEnded',
+    'youtubeRuntimeText','youtubeRuntimeCheck','youtubeRuntimeUpdate']
+  const panel = { posts: [], applied: [], fitted: 0, progress: [] }
+  const draw = () => {
+    if (panel.elements) panel.elements.youtubeInput.isConnected = false
+    const elements = panel.elements = Object.fromEntries(ids.map(id => [id, node()]))
+    elements.youtubeInput.value = ''
+    elements.youtubeInput.closest = () => ({ querySelectorAll: () => [elements.youtubeInput, elements.youtubeInspect, elements.youtubeAdd] })
+  }
+  const context = vm.createContext({
+    document: { getElementById: id => panel.elements[id], createElement: node,
+      querySelectorAll: selector => selector === '[data-youtube-status]' ? pinned.map(videoId => ({ dataset: { youtubeStatus: videoId } })) : [] },
+    extractorPost: async body => {
+      panel.posts.push(body)
+      if (body.action === 'youtubeRuntime') return { success: true, version: '2026.10.26', managed: true }
+      if (body.action === 'youtubeCookies') return { success: true, configured: false }
+      if (body.action === 'youtubeStatus') return { success: true, statuses: {} }
+      if (body.action === 'youtubeAdd') panel.progress.push(panel.elements.youtubeEvents.textContent)
+      return respond(body)
+    },
+    applyExtractorResult: (result, message) => { panel.applied.push(message); if (redraws) panel.redraw() },
+    fitRuleListInput: () => { panel.fitted++ } })
+  panel.redraw = () => { draw(); vm.runInContext('initYouTubeSubscriptions()', context) }
+  // 请求体是在 vm 里建的，数组原型不是这边的：过一遍 JSON 再比
+  panel.adds = () => JSON.parse(JSON.stringify(panel.posts.filter(post => post.action === 'youtubeAdd')))
+  draw(); vm.runInContext(source + '\ninitYouTubeSubscriptions()', context)
+  return panel
+}
+const watchLink = videoId => 'https://www.youtube.com/watch?v=' + videoId
+const skyEvents = { success: true, item: { channelId: 'UCoMdktPbSTixAyNGwb-UYkQ', name: 'Sky News' }, events: [
+  ['aaaaaaaaaaa', 'Sky News Live', 'is_live'], ['bbbbbbbbbbb', 'Sky News Ukraine', 'is_live'], ['ccccccccccc', 'Press conference', 'is_upcoming'],
+].map(([videoId, name, status]) => ({ channelId: 'UCoMdktPbSTixAyNGwb-UYkQ', videoId, name, status, url: watchLink(videoId) })) }
+
+await check('admin subscribes the ticked events in one request; already pinned events offer nothing; failures survive the redraw', async () => {
+  let results = [{ url: watchLink('bbbbbbbbbbb'), name: 'Sky News Ukraine', status: 'added' },
+    { url: watchLink('ccccccccccc'), status: 'failed', message: '只能订阅正在直播或已预约的场次' }]
+  const panel = adminPanel(body => body.action === 'youtubeInspect' ? skyEvents : { success: true, data: {}, results }, { pinned: ['aaaaaaaaaaa'] })
+  panel.elements.youtubeInput.value = '@SkyNews'
+  await panel.elements.youtubeInspect.onclick()
+  const [, done, second, third, bar, note] = panel.elements.youtubeEvents.children
+  assert.equal(done.textContent, '直播中 · Sky News Live · 已订阅')
+  assert.equal(done.children.length, 0, '已经固定的场次不再给勾选框和按钮')
+  const [all, many] = bar.children
+  const boxes = [second, third].map(row => row.children[0].children[0])
+  assert.equal(many.textContent, '订阅选中的 0 场'); assert.equal(many.disabled, true)
+  boxes[0].checked = true; boxes[0].onchange()
+  assert.equal(many.textContent, '订阅选中的 1 场'); assert.equal(many.disabled, false); assert.equal(all.textContent, '全选')
+  all.onclick()
+  assert.ok(boxes.every(box => box.checked)); assert.equal(many.textContent, '订阅选中的 2 场'); assert.equal(all.textContent, '取消全选')
+  await many.onclick()
+  assert.deepEqual(panel.adds(), [{ action: 'youtubeAdd', urls: ['bbbbbbbbbbb', 'ccccccccccc'].map(watchLink), pin: true }])
+  assert.match(panel.applied.at(-1), /^已订阅 1 场/)
+  assert.deepEqual(panel.elements.youtubeEvents.children.map(row => row.textContent),
+    ['已订阅 1 场；1 场没订上，原因见下。', 'Press conference：只能订阅正在直播或已预约的场次'], '重绘之后结果还在')
+  panel.redraw()
+  assert.equal(panel.elements.youtubeEvents.children.length, 0, '结果只显示一次')
+
+  // 一场都没订上：不重绘，场次列表留着，原因写在列表下面
+  results = [{ url: watchLink('bbbbbbbbbbb'), status: 'failed', message: '出口被拦', reasonCode: 'BOT_CHECK' }, { url: watchLink('ccccccccccc'), status: 'skipped' }]
+  panel.elements.youtubeInput.value = '@SkyNews'
+  await panel.elements.youtubeInspect.onclick()
+  const list = panel.elements.youtubeEvents.children
+  const applied = panel.applied.length
+  list[4].children[0].onclick()
+  await list[4].children[1].onclick()
+  assert.equal(panel.applied.length, applied)
+  assert.equal(panel.elements.youtubeEvents.children, list)
+  assert.deepEqual(list[5].children.map(row => row.textContent), ['1 场没订上，原因见下；后面 1 场没有再试。', 'Sky News Ukraine：出口被拦'])
+})
+
+await check('admin keeps the single-event layout when only one event can be subscribed', async () => {
+  const panel = adminPanel(() => ({ ...skyEvents, events: skyEvents.events.slice(0, 2) }), { pinned: ['aaaaaaaaaaa'] })
+  panel.elements.youtubeInput.value = '@SkyNews'
+  await panel.elements.youtubeInspect.onclick()
+  const [, done, only, ...extra] = panel.elements.youtubeEvents.children
+  assert.equal(done.textContent, '直播中 · Sky News Live · 已订阅')
+  assert.equal(only.textContent, '直播中 · Sky News Ukraine '); assert.equal(only.children[0].textContent, '订阅此场')
+  assert.equal(extra.length, 0, '只有一场可订时不出勾选框和「订阅选中」')
+})
+
+await check('admin follows several pasted channels one request at a time and leaves the failed lines in the box', async () => {
+  const panel = adminPanel(body => body.url === '@b' ? { success: false, message: 'YouTube 解析失败', reasonCode: 'EXTRACTION_FAILED' }
+    : body.url === '@c' ? { success: true, existed: true, data: {} } : { success: true, data: {} })
+  panel.elements.youtubeInput.value = '@a\n\n  @b  \r\n@a\n@c'
+  await panel.elements.youtubeAdd.onclick()
+  assert.deepEqual(panel.adds(), ['@a', '@b', '@c'].map(url => ({ action: 'youtubeAdd', url })), '空行、首尾空格和重复的行去掉，逐个发')
+  assert.deepEqual(panel.progress, ['正在关注第 1/3 个：@a', '正在关注第 2/3 个：@b', '正在关注第 3/3 个：@c'])
+  assert.match(panel.applied.at(-1), /^已关注 1 个频道/)
+  assert.equal(panel.elements.youtubeInput.value, '@b')
+  assert.equal(panel.fitted, 1)
+  assert.deepEqual(panel.elements.youtubeEvents.children.map(row => row.textContent),
+    ['已关注 1 个频道；1 个本来就在列表里；1 个没加成，原因见下。没加成和没处理的留在输入框里，再点「关注频道」继续。', '@b：YouTube 解析失败'])
+
+  // 「查看场次」只认一行；只有一行时照旧走原来的单个关注
+  const before = panel.posts.length
+  panel.elements.youtubeInput.value = '@a\n@b'
+  await panel.elements.youtubeInspect.onclick()
+  assert.equal(panel.posts.length, before)
+  assert.match(panel.elements.youtubeEvents.textContent, /一次只能查一个/)
+  panel.elements.youtubeInput.value = ' @a \n'
+  await panel.elements.youtubeAdd.onclick()
+  assert.deepEqual(panel.adds().at(-1), { action: 'youtubeAdd', url: '@a' })
+  assert.match(panel.applied.at(-1), /^已关注频道/)
+})
+
+await check('admin stops a batch when the exit is blocked, takes ten at a time, and shows a batch that failed outright', async () => {
+  const twelve = Array.from({ length: 12 }, (_, i) => '@n' + (i + 1))
+  const blocked = adminPanel(body => body.url === '@n2' ? { success: false, message: '出口被拦', reasonCode: 'BOT_CHECK' } : { success: true, data: {} })
+  blocked.elements.youtubeInput.value = twelve.join('\n')
+  await blocked.elements.youtubeAdd.onclick()
+  assert.deepEqual(blocked.adds().map(post => post.url), ['@n1', '@n2'], '被拦之后不再接着试')
+  assert.equal(blocked.elements.youtubeInput.value, twelve.slice(1).join('\n'), '被拦的那个和后面没试的都留着')
+  assert.match(blocked.elements.youtubeEvents.children[0].textContent, /^已关注 1 个频道；1 个没加成，原因见下；后面 10 个没有再试。/)
+
+  const capped = adminPanel(() => ({ success: true, data: {} }))
+  capped.elements.youtubeInput.value = twelve.join('\n')
+  await capped.elements.youtubeAdd.onclick()
+  assert.equal(capped.adds().length, 10)
+  assert.equal(capped.elements.youtubeInput.value, '@n11\n@n12')
+  assert.match(capped.elements.youtubeEvents.children[0].textContent, /^已关注 10 个频道；一次最多 10 个，还剩 2 个。/)
+  await capped.elements.youtubeAdd.onclick()
+  assert.equal(capped.adds().length, 12, '再点一次接着加剩下的')
+  assert.equal(capped.elements.youtubeInput.value, '')
+  assert.equal(capped.elements.youtubeEvents.children[0].textContent, '已关注 2 个频道。')
+
+  // 模块配置有没保存的改动时，订阅成功也不重绘这一块：结果就地显示，不留到以后才冒出来
+  const dirty = adminPanel(body => body.action === 'youtubeInspect' ? skyEvents : body.urls
+    ? { success: true, data: {}, results: body.urls.map(url => ({ url, status: 'added' })) }
+    : body.url === '@b' ? { success: false, message: 'YouTube 解析失败' } : { success: true, data: {} }, { redraws: false })
+  dirty.elements.youtubeInput.value = '@a\n@b'
+  await dirty.elements.youtubeAdd.onclick()
+  assert.equal(dirty.applied.length, 1)
+  assert.equal(dirty.elements.youtubeInput.value, '@b')
+  assert.match(dirty.elements.youtubeEvents.children[0].textContent, /^已关注 1 个频道；1 个没加成/)
+  dirty.elements.youtubeInput.value = '@SkyNews'
+  await dirty.elements.youtubeInspect.onclick()
+  const [, , , , dirtyBar, dirtyNote] = dirty.elements.youtubeEvents.children
+  dirtyBar.children[0].onclick()
+  await dirtyBar.children[1].onclick()
+  assert.deepEqual(dirtyNote.children.map(row => row.textContent), ['已订阅 3 场。'])
+  dirty.redraw()
+  assert.equal(dirty.elements.youtubeEvents.children.length, 0, '就地显示过的结果，下次重绘不再出现')
+
+  // 后台接口都连不上：一个都没加成，不重绘，输入原样留着
+  const down = adminPanel(() => { throw new TypeError('Failed to fetch') })
+  down.elements.youtubeInput.value = '@a\n@b'
+  const input = down.elements.youtubeInput
+  await down.elements.youtubeAdd.onclick()
+  assert.equal(down.adds().length, 1)
+  assert.equal(down.applied.length, 0)
+  assert.equal(down.elements.youtubeInput, input)
+  assert.equal(input.value, '@a\n@b')
+  assert.deepEqual(down.elements.youtubeEvents.children.map(row => row.textContent),
+    ['1 个没加成，原因见下；后面 1 个没有再试。没加成和没处理的留在输入框里，再点「关注频道」继续。', '@a：无法连接源管理接口'])
+  assert.equal(down.elements.youtubeAdd.disabled, false, '结束后按钮放开')
 })
 console.log(`YouTube recovery: ${passed} checks passed`)

@@ -278,6 +278,24 @@ await test('「HTTP 200 但其实失败」按各家的返回判断；错误里�
   assert.match(http.message, /^HTTP 404：not found$/)
 })
 
+await test('Telegram 常见报错配中文提示，原文接在后面；没对上的照原样报', async () => {
+  const tg = { type: 'telegram', botToken: '123456:SECRET', chatId: '654321' }
+  const send = (status, body) => sendToChannel(tg, message, { fetchImpl: fakeFetch(() => ({ status, body })) })
+  const toBot = await send(403, { ok: false, error_code: 403, description: "Forbidden: the bot can't send messages to the bot" })
+  assert.equal(toBot.ok, false)
+  assert.match(toBot.message, /^Chat ID 填成了机器人的 ID.*（HTTP 403：Forbidden: the bot can't send messages to the bot）$/)
+  assert.match((await send(403, { ok: false, error_code: 403, description: "Forbidden: bots can't send messages to bots" })).message, /^Chat ID 填成了机器人的 ID/)
+  assert.match((await send(403, { ok: false, error_code: 403, description: "Forbidden: bot can't initiate conversation with a user" })).message, /^还没给这个机器人发过消息/)
+  assert.match((await send(401, { ok: false, error_code: 401, description: 'Unauthorized' })).message, /^Bot Token 不对.*（HTTP 401：Unauthorized）$/)
+  assert.match((await send(400, { ok: false, error_code: 400, description: 'Bad Request: group chat was upgraded to a supergroup chat', parameters: { migrate_to_chat_id: -1001234567890 } })).message, /Chat ID 要改成 -1001234567890/)
+  assert.equal((await send(400, { ok: false, error_code: 400, description: 'Bad Request: message text is empty' })).message, 'HTTP 400：Bad Request: message text is empty')
+  assert.match((await send(404, { ok: false, error_code: 404, description: 'Not Found' })).message, /^请求地址不对：Bot Token 格式有误.*（HTTP 404：Not Found）$/)
+  // 反代回的 HTML 404 也给同样的提示
+  assert.match((await send(404, '<html>404</html>')).message, /^请求地址不对.*（HTTP 404）$/)
+  // 反代回的不是 Telegram 的 JSON：照通用规则报 HTTP 状态
+  assert.equal((await send(502, 'Bad Gateway')).message, 'HTTP 502')
+})
+
 // ── 自定义接口 ─────────────────────────────────────────────────────────────
 const custom = (extra = {}) => ({ type: 'custom', url: 'https://push.example.com/send', token: 'TK', ...extra })
 
@@ -492,6 +510,19 @@ await test('添加校验必填与地址格式；后台列表打码；编辑时�
   const n = makeNotifier()
   assert.throws(() => n.addChannel({ type: 'nope' }), /不支持/)
   assert.throws(() => n.addChannel({ type: 'telegram', botToken: '1:A' }), /Chat ID/)
+  assert.throws(() => n.addChannel({ type: 'telegram', botToken: '123456:ABC', chatId: '123456' }), /Chat ID 填成了机器人的 ID/)
+  const realToken = '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw'
+  const tgNotifier = makeNotifier()
+  const tg = extra => tgNotifier.addChannel({ type: 'telegram', chatId: '42', botToken: realToken, ...extra })
+  assert.throws(() => tg({ botToken: `bot${realToken}` }), /前面不要写 bot/)
+  assert.throws(() => tg({ botToken: realToken.replace(':', '：') }), /英文半角/)
+  assert.throws(() => tg({ botToken: realToken.replace(':', ': ') }), /空格或换行/)
+  assert.throws(() => tg({ botToken: '123456789' }), /不完整/)
+  assert.throws(() => tg({ botToken: '123456789:short' }), /格式不对/)
+  assert.throws(() => tg({ apiBase: 'https://api.telegram.org/bot' }), /API 地址/)
+  assert.throws(() => tg({ apiBase: `https://api.telegram.org/bot${realToken}/sendMessage` }), /API 地址/)
+  assert.ok(tg({ apiBase: 'https://tg.example.com/botapi' }))
+  assert.ok(tg({}))
   assert.throws(() => n.addChannel({ type: 'wecom', url: 'ftp://x' }), /http/)
   assert.throws(() => n.addChannel({ type: 'wecomApp', corpId: 'ww1', agentId: '1000002' }), /Secret/)
   assert.throws(() => n.addChannel({ type: 'wecomApp', corpId: 'ww1', agentId: 'abc', secret: 'S' }), /AgentId 是一串数字/)

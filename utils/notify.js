@@ -66,7 +66,7 @@ export const CHANNEL_TYPES = {
     name: 'Telegram 机器人',
     fields: [
       { key: 'botToken', label: 'Bot Token', secret: true, required: true, placeholder: '123456:ABC-…' },
-      { key: 'chatId', label: 'Chat ID', required: true, placeholder: '个人或群组的 chat id，如 123456789 / -100…' },
+      { key: 'chatId', label: 'Chat ID', required: true, placeholder: '你自己或群的 ID，如 123456789 / -100…（不是 Token 冒号前那串）' },
       { key: 'apiBase', label: 'API 地址（大陆部署连不上 api.telegram.org 时填反代地址，留空用官方）', placeholder: 'https://api.telegram.org' },
     ],
   },
@@ -198,6 +198,9 @@ function validateChannel(channel) {
     if (channel[key] && !isHttpUrl(channel[key])) return '地址要以 http:// 或 https:// 开头'
   }
   if (channel.agentId && !/^\d+$/.test(channel.agentId)) return 'AgentId 是一串数字，如 1000002'
+  // Bot Token 是「机器人ID:密钥」，把冒号前那串当 Chat ID 发会被拒：机器人不能给机器人发消息
+  if (channel.type === 'telegram' && channel.chatId === channel.botToken.split(':')[0]) return TELEGRAM_BOT_CHAT_ID_HINT
+  if (channel.type === 'telegram') return telegramTokenError(channel.botToken) || telegramApiBaseError(channel.apiBase)
   if (channel.type === 'custom') return validateCustom(channel)
   return ''
 }
@@ -473,8 +476,55 @@ function wecomAppError({ errcode, errmsg = '' }) {
   return `${errcode} ${hint}${ip ? `（本机出口 IP ${ip}）` : ''}`
 }
 
+// Telegram 报错的 description 是英文，最常见的几种配上该改哪一项，原文接在后面
+const TELEGRAM_BOT_CHAT_ID_HINT = 'Chat ID 填成了机器人的 ID，Bot Token 冒号前那串不能填；要填你自己或群的 ID，给 @userinfobot 发条消息就能查到自己的'
+const TELEGRAM_HINTS = [
+  [/can't send messages to (the )?bots?/i, TELEGRAM_BOT_CHAT_ID_HINT],
+  [/can't initiate conversation/i, '还没给这个机器人发过消息，先在 Telegram 里给它发一句 /start'],
+  [/blocked by the user/i, '机器人被你屏蔽了，解除屏蔽后给它发一句 /start'],
+  [/kicked|not a member/i, '机器人不在这个群或频道里，先把它加进去（频道要设成管理员）'],
+  [/chat not found/i, '找不到这个 Chat ID：核对一下数字，群的 ID 是 -100 开头，而且机器人要已经在群里'],
+]
+
+// 按状态码给的提示：格式对但作废的 Token 回 401；Token 格式不对或 API 地址带了多余路径，地址拼不对，回 404
+const TELEGRAM_STATUS_HINTS = {
+  401: 'Bot Token 不对，去 @BotFather 重新复制完整的 Token',
+  404: '请求地址不对：Bot Token 格式有误（缺冒号后半段、前面多了 bot、有空格或全角冒号），或「API 地址」带了多余路径，留空或只填到域名',
+}
+
+function telegramError(status, { error_code: code, description, parameters } = {}) {
+  const ok2xx = status >= 200 && status < 300
+  const detail = description || (ok2xx ? '发送失败' : '')
+  const raw = ok2xx ? detail : `HTTP ${status}${detail ? `：${detail}` : ''}`
+  if (parameters?.migrate_to_chat_id) return `群升级成了超级群，Chat ID 要改成 ${parameters.migrate_to_chat_id}（${raw}）`
+  const hint = TELEGRAM_STATUS_HINTS[code ?? status] || TELEGRAM_HINTS.find(([pattern]) => pattern.test(detail))?.[1]
+  return hint ? `${hint}（${raw}）` : raw
+}
+
+/** Bot Token 应为「数字:一串字母数字」。格式不对时 Telegram 只回 404 Not Found，保存时就说清楚哪里不对。 */
+function telegramTokenError(token) {
+  if (/^\d+:[\w-]{20,}$/.test(token)) return ''
+  if (/^bot/i.test(token)) return 'Bot Token 前面不要写 bot，直接粘贴 @BotFather 给的整串（数字:一串字母数字）'
+  if (token.includes('：')) return 'Bot Token 里的冒号要用英文半角「:」'
+  if (/\s/.test(token)) return 'Bot Token 中间有空格或换行，到 @BotFather 重新整串复制'
+  if (!token.includes(':')) return 'Bot Token 不完整：要连冒号后面那一段一起复制'
+  return 'Bot Token 格式不对，应为「数字:一串字母数字」，到 @BotFather 整串复制'
+}
+
+/** API 地址只填到域名（反代有路径前缀就到前缀为止），带上 /bot、Token 或方法名都会拼出错的地址。 */
+function telegramApiBaseError(apiBase) {
+  if (!apiBase) return ''
+  return /\/bot(\d|\/|$)/i.test(new URL(apiBase).pathname)
+    ? '「API 地址」只填到域名（反代有路径前缀就填到前缀为止），后面不要带 /bot 和 Token；用官方地址就留空'
+    : ''
+}
+
 /** 各家「HTTP 200 但其实失败」的判断，返回错误信息或 ''。 */
 function responseError(type, status, payload) {
+  // 反代回的 404 / 401 可能不是 JSON，照样按 Telegram 的状态码给提示
+  if (type === 'telegram' && (payload?.ok === false || status === 401 || status === 404)) {
+    return telegramError(status, payload && typeof payload === 'object' ? payload : {})
+  }
   if (status < 200 || status >= 300) {
     const detail = payload?.description || payload?.errmsg || payload?.msg || payload?.message || ''
     return `HTTP ${status}${detail ? `：${detail}` : ''}`
@@ -486,7 +536,6 @@ function responseError(type, status, payload) {
     const code = payload.code ?? payload.StatusCode
     return code ? `${code} ${payload.msg || payload.StatusMessage || ''}`.trim() : ''
   }
-  if (type === 'telegram') return payload.ok === false ? (payload.description || '发送失败') : ''
   if (type === 'bark') return payload.code && payload.code !== 200 ? (payload.message || `code ${payload.code}`) : ''
   return ''
 }

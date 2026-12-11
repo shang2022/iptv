@@ -8,7 +8,7 @@ import { appendModuleEpg } from "./moduleEpg.js"
 import { normalizeKey, logoMatchName } from "./channelNormalize.js"
 import { ensureLogoIndex, resolveLibraryLogo } from "./logoLibrary.js"
 import { renderOpts, needsOpts } from "./channelOpts.js"
-import { renderCatchupAttrs } from "./channelCatchup.js"
+import { createCatchupRenderer, HEADER_CATCHUP, renderCatchupAttrs } from "./channelCatchup.js"
 import { hasReplaceToken } from "./replaceToken.js"
 import { catchupForProxyEntry, claimsRef as claimsCustomProxyRef } from "./customSourceProxy.js"
 import { refreshToken as enableTokenRefresh, host, pass, enableMigu, externalLogoBase, enableLogoCache, cctvLogoStyle } from "../config.js"
@@ -101,7 +101,12 @@ export function logoCandidates(channelItem, groupName, libraryAllowed, { hosting
   const backed = hosting ? packBackedLogoUrl(channelItem, style) : ''
   if (backed) candidates.push({ url: backed, from: 'pack' })
   const own = backed ? '' : (channelItem.pics?.highResolutionH || channelItem.logo || '')
-  if (own) candidates.push({ url: own, from: 'source' })
+  if (own) {
+    // Add the deployment prefix here, after the merger has checked all source data.
+    const bundledRadioIcon = channelItem.radio && channelItem.sourceId?.startsWith('xt:radio-')
+      && /^\/radio-icons\/[a-z0-9-]+\.(?:png|jpg|svg)$/.test(own)
+    candidates.push({ url: bundledRadioIcon ? '${replace}' + own : own, from: 'source' })
+  }
   const packed = backed ? '' : packLogoUrl(channelItem, groupName, style)
   if (packed) candidates.push({ url: packed, from: 'pack' })
   if (libraryAllowed && externalLogoBase) {
@@ -346,7 +351,9 @@ async function updateTV(hours, options = {}) {
       }
     }
   }
-  appendFileSync(interfacePath, `#EXTM3U x-tvg-url="\${replace}/playback.xml" catchup="append" catchup-source="?playbackbegin=\${(b)yyyyMMddHHmmss}&playbackend=\${(e)yyyyMMddHHmmss}"\n`)
+  appendFileSync(interfacePath, `#EXTM3U x-tvg-url="\${replace}/playback.xml"${renderCatchupAttrs(HEADER_CATCHUP)}\n`)
+  // 行内回看声明之后补写文件头那份，见 createCatchupRenderer
+  const catchupAttrsFor = createCatchupRenderer()
   // 项目自有公告频道固定写在原始播放列表首位。它仍会进入「我的频道」配置链，
   // 因此用户可像普通频道一样隐藏、移动、重命名，不强塞给不需要的配置档。
   appendFileSync(interfacePath, announcementM3uEntry())
@@ -451,9 +458,15 @@ async function updateTV(hours, options = {}) {
             ? `\${replace}/relay/${channelItem.deferredRef}.m3u8`
             : `\${replace}/${channelItem.deferredRef}`
       } else if (isExternal && claimsCustomProxyRef(channelItem.proxyRef)) {
-        // 最高画质入口默认只转发主清单；是否全转发由解析器按源的 useProxy 开关决定。
-        // 仅开网络代理的源沿用 /proxy/ 入口。频道身份仍按原地址算，见下方 identity-url。
-        playUrl = `\${replace}/${channelItem.topFirst ? 'relay' : 'proxy'}/${channelItem.proxyRef}.m3u8`
+        if (channelItem.requireProxy) {
+          // 网页可返回 HLS 或无后缀的连续音频，播放时用同一个出口识别内容。
+          const ext = new URL(channelItem.url).pathname.match(/\.(m3u8|mp3|aac|m4a|ogg|opus|wav|flac)$/i)?.[0] || ''
+          playUrl = '${replace}/proxy/cr-' + channelItem.proxyRef.slice(3) + ext.toLowerCase()
+        } else {
+          // 最高画质入口默认只转发主清单；是否全转发由解析器按源的 useProxy 开关决定。
+          // 仅开网络代理的源沿用 /proxy/ 入口。频道身份仍按原地址算，见下方 identity-url。
+          playUrl = `\${replace}/${channelItem.topFirst ? 'relay' : 'proxy'}/${channelItem.proxyRef}.m3u8`
+        }
       } else if (isExternal || isExtractor) {
         playUrl = channelItem.url      // 外部源 / 抓取模块使用url
       } else {
@@ -517,10 +530,10 @@ async function updateTV(hours, options = {}) {
       // 频道级回看声明：模块的 catchup:'none'（issue #119）与第三方订阅自带的模板 / 天数（issue #190），
       // 行内覆盖订阅头的咪咕模板。没有声明时为空串，输出与之前逐字节一致。
       // 改写成本机入口的自定义源频道：入口不带 ?，& 开头的回看模板要改成 ? 开头
-      const catchupAttr = renderCatchupAttrs(isExternal && claimsCustomProxyRef(channelItem.proxyRef)
+      const catchupAttr = catchupAttrsFor(isExternal && claimsCustomProxyRef(channelItem.proxyRef)
         ? catchupForProxyEntry(channelItem)
         : channelItem)
-      appendFileSync(interfacePath, `#EXTINF:-1 tvg-id="${channelItem.name}" tvg-name="${channelItem.name}" tvg-logo="${logoUrl}"${sourceAttr}${identityAttr}${catchupAttr} group-title="${datas[i].name}",${channelItem.name}\n${optLines}${playUrl}\n`)
+      appendFileSync(interfacePath, `#EXTINF:-1 tvg-id="${channelItem.name}" tvg-name="${channelItem.name}" tvg-logo="${logoUrl}"${channelItem.radio === true ? ' radio="true"' : ''}${sourceAttr}${identityAttr}${catchupAttr} group-title="${datas[i].name}",${channelItem.name}\n${optLines}${playUrl}\n`)
       writtenChannels++
       // txt：diyp/TVBox 格式只有「频道名,地址」两列，放不下请求头，依赖请求头的
       // 频道写进去必定 403——缺一个台好过一个死台，整条跳过。

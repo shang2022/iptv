@@ -18,5 +18,5 @@ const otherContent = /解说|说电影|影评|速看|看完|盘点|混剪|剪辑
 
 export function isWatchTogetherFilm(platform, room, category) {
   if (category !== '一起看' || room.name === room.nick || otherContent.test(room.name)) return false
-  return filmTitles[platform].get(room.roomId)?.test(room.name) ?? false
+  return filmTitles[platform]?.get(room.roomId)?.test(room.name) ?? false
 }

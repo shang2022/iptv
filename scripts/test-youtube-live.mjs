@@ -3,7 +3,7 @@ import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import youtube from '../extractors/youtube-live/index.js'
-import { normalizeYouTubeInput, record, refOf, parseVideoChannel, parseVideo, parseBroadcasts, inspect, inspectEvent, mediaUrl, parseLive, liveInfo, publicManifest, liveWindow, renewedLink, videoStatus, ytDlpError, unreachableMessage } from '../extractors/youtube-live/api.js'
+import { normalizeYouTubeInput, record, refOf, records, addRecords, parseVideoChannel, parseVideo, parseBroadcasts, inspect, inspectEvent, inspectEvents, mediaUrl, parseLive, liveInfo, publicManifest, liveWindow, renewedLink, videoStatus, ytDlpError, unreachableMessage } from '../extractors/youtube-live/api.js'
 import { topVariantFirst } from '../utils/hlsTopFirst.js'
 import { lookup, toProxyManifest } from '../utils/hlsProxy.js'
 import { ExtractorManager } from '../utils/extractorManager.js'
@@ -91,6 +91,46 @@ assert.deepEqual(await inspectEvent('https://youtube.com/live/' + id + '?si=shar
 assert.notEqual(refOf(await inspectEvent('https://youtu.be/' + id, livePage)), refOf(channel), '固定场次和关注频道是两条订阅')
 await assert.rejects(inspectEvent('@ABCNews', livePage), /查看场次/)
 await assert.rejects(inspectEvent('https://youtu.be/' + id, { readWatchPage: async () => page('OK',{isLiveContent:false}) }), /正在直播或已预约/)
+
+// 勾选几场一起订阅：逐场读官网页面，结果与勾选顺序一致；某一场不能订不影响别的
+const watch = videoId => 'https://www.youtube.com/watch?v=' + videoId
+const [second, ended, third] = ['Second00001', 'Ended000001', 'Third000001']
+const pages = { [id]: page('OK',{isLive:true}), [second]: page('LIVE_STREAM_OFFLINE',{videoId:second,title:'Second stream'}),
+  [ended]: page('OK',{videoId:ended}, {endTimestamp:'2026-11-03'}), [third]: page('OK',{videoId:third,title:'Third stream',isLive:true}) }
+let reading = 0, peak = 0
+const many = await inspectEvents([id, second, ended, third].map(watch), { readWatchPage: async videoId => {
+  peak = Math.max(peak, ++reading); await new Promise(setImmediate); reading--
+  return pages[videoId]
+} })
+assert.deepEqual(many.map(row => row.url), [id, second, ended, third].map(watch))
+assert.deepEqual(many.map(row => row.item?.videoId), [id, second, undefined, third])
+assert.match(many[2].error.message, /正在直播或已预约/)
+assert.ok(peak > 1 && peak <= 3, '最多 3 路同时读')
+// 出口被拦 / 连不上：还没开始查的不再去试，已经查到的照留
+const blocked = Object.assign(new Error('出口被拦'), { exitBlocked: true, reasonCode: 'BOT_CHECK' })
+const tried = []
+const halted = await inspectEvents([id, second, third].map(watch), { concurrency: 1, readWatchPage: async videoId => {
+  tried.push(videoId)
+  if (videoId === second) throw blocked
+  return pages[videoId]
+} })
+assert.deepEqual(tried, [id, second], '被拦之后不再读第三场')
+assert.equal(halted[0].item.videoId, id)
+assert.equal(halted[1].error, blocked)
+assert.ok(!halted[2].item && !halted[2].error, '没去查的既不算成功也不算失败')
+// 并进现有订阅：已有的不重复、失败带原因、没查的标 skipped，原数组不动
+const saved = [channel, pinned]
+const merged = addRecords(saved, [...halted.slice(0, 2), many[1], many[1], halted[2]])
+assert.deepEqual(merged.results.map(row => row.status), ['exists', 'failed', 'added', 'exists', 'skipped'])
+assert.deepEqual(merged.results[1], { url: watch(second), status: 'failed', message: '出口被拦', reasonCode: 'BOT_CHECK' })
+assert.equal(merged.results[2].name, 'Second stream')
+assert.deepEqual(merged.next, [channel, pinned, many[1].item])
+assert.equal(saved.length, 2)
+// 满 100 个：后面的记为失败并带 SUBSCRIPTION_LIMIT，后台据此停下
+const full = addRecords(saved, [many[1], many[3]], 3)
+assert.deepEqual(full.results.map(row => [row.status, row.reasonCode]), [['added', undefined], ['failed', 'SUBSCRIPTION_LIMIT']])
+assert.equal(full.next.length, 3)
+assert.throws(() => records({ subscriptions: JSON.stringify(Array.from({ length: 101 }, () => channel)) }), err => err.reasonCode === 'SUBSCRIPTION_LIMIT')
 // 「查看场次」粘的是单场链接：这一场排第一（不在频道直播页里的 unlisted 也列出来），不重复
 const unlisted = 'Unlisted001'
 const pastedReads = {
@@ -128,7 +168,7 @@ assert.match(ytDlpError(tooMany,{proxied:true}).message,/限制了当前出口�
 assert.match(ytDlpError(tooMany,{proxied:false}).message,/限制了当前出口或访客会话.*网络代理/)
 assert.ok(ytDlpError(botCheck).exitBlocked && ytDlpError(tooMany).exitBlocked,'人机验证与限流标为出口被拦，播放侧据此冷却')
 assert.ok(!ytDlpError('ERROR: [youtube] x: Some new extractor failure').exitBlocked)
-assert.match(ytDlpError('ERROR: [youtube] x: Join this channel to get access to members-only content').message,/需要会员权限.*普通登录不一定可用/)
+assert.match(ytDlpError('ERROR: [youtube] x: Join this channel to get access to members-only content').message,/需要会员权限.*cookies.txt/)
 for (const net of ['ERROR: Unable to download webpage: <urlopen error [Errno 111] Connection refused>', 'ERROR: [youtube] x: Read timed out. (read timeout=12.0)',
   "ERROR: Unable to download API page: ('Cannot connect to proxy.', ConnectionResetError(54, 'Connection reset by peer'))", 'Tunnel connection failed: 502 Bad Gateway']) {
   assert.match(ytDlpError(net).message,/网络代理/,net)
@@ -144,11 +184,11 @@ const reasons = [
   ['YouTube is requiring a captcha challenge before playback', 'BOT_CHECK', /人机验证/],
   ['HTTP Error 429: Too Many Requests', 'RATE_LIMITED', /请求受限/],
   ["This content isn't available, try again later. The current session has been rate-limited", 'RATE_LIMITED', /请求受限/],
-  ['Sign in to confirm your age', 'LOGIN_REQUIRED', /年龄验证.*浏览器登录不会同步/],
+  ['Sign in to confirm your age', 'LOGIN_REQUIRED', /年龄验证.*cookies.txt/],
   ['This video is age-restricted', 'LOGIN_REQUIRED', /年龄验证/],
   ['Join this channel to get access to members-only content', 'MEMBERS_ONLY', /需要会员权限/],
   ['Private video. Sign in if you have been granted access', 'PRIVATE_VIDEO', /仅获授权的账号/],
-  ['Sign in to watch this video', 'LOGIN_REQUIRED', /需要登录.*仅支持匿名公开直播/],
+  ['Sign in to watch this video', 'LOGIN_REQUIRED', /需要登录.*cookies.txt/],
   ['The uploader has not made this video available in your country', 'GEO_RESTRICTED', /地区限制/],
   ['This video is not available in your country', 'GEO_RESTRICTED', /地区限制/],
   ['This live event will begin in 3 hours', 'NOT_LIVE', /未开播/],

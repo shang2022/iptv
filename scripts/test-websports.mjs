@@ -10,7 +10,7 @@ process.env.mdataDir = dataDir
 process.env.mbuiltInSourcesUrl = ''
 process.env.mblank = 'true'
 after(() => rmSync(dataDir, { recursive: true, force: true }))
-const { createProvider, expiryOf, hasEnded, isLiveManifest, isPublicUrl, kickoffOf, linePaths, normalizeSiteConfig, parseMatches, parseSite, wrappedPlayerUrl } = await import('../extractors/websports/api.js')
+const { createProvider, expiryOf, hasEnded, isLiveManifest, isPublicUrl, kickoffOf, linePaths, mayHaveEnded, normalizeSiteConfig, parseMatches, parseSite, wrappedPlayerUrl } = await import('../extractors/websports/api.js')
 const { default: builtInSourceManager } = await import('../utils/builtInSources.js')
 const { default: extractor } = await import('../extractors/websports/index.js')
 const { declaredHeight, firstUri, heightOfSegment, spsHeight } = await import('../extractors/websports/resolution.js')
@@ -127,6 +127,79 @@ test('刷新时去掉已结束的场次，还没开赛的照样列出', async ()
   // 22:00 的足球 00:45 后算结束，03:00 的篮球还没开赛
   assert.deepEqual(await ids(at('2026-11-01T00:46:00')), ['825412'])
   assert.deepEqual(await ids(at('2026-11-01T06:01:00')), [])
+})
+
+test('开赛满 100 分钟才查线路，时间读不出来的不查', () => {
+  const at = text => Date.parse(`${text}+08:00`)
+  const match = { time: '12-08 19:30', sport: 'football' }
+  assert.equal(mayHaveEnded(match, at('2026-12-08T21:10:00')), false)
+  assert.equal(mayHaveEnded(match, at('2026-12-08T21:11:00')), true)
+  assert.equal(mayHaveEnded({ time: '看不懂', sport: 'football' }, at('2026-12-08T23:00:00')), false)
+})
+
+test('开赛满 100 分钟后查线路：隔开 5 分钟以上、连续两次都没有在播的才不列出', async () => {
+  const state = {}
+  let clock = Date.parse('2026-10-31T23:41:00+08:00')
+  const provider = createProvider({ fetchImpl: mockSite(state), now: () => clock, decode: decodeMock })
+  const ids = async () => (await provider.discover()).map(match => match.id)
+  const entryVisits = () => state.calls.filter(raw => raw.includes('/play/steam')).length
+  assert.deepEqual(await ids(), ['825411', '825412'], '22:00 的足球还在播')
+  assert.equal(entryVisits(), 2, '先试被拒的入口，再换下一个；03:00 的篮球还没开赛，不查')
+
+  state.streamEnded = true
+  clock += 60 * 1000
+  assert.deepEqual(await ids(), ['825411', '825412'])
+  assert.equal(entryVisits(), 2, '刚查过在播，5 分钟内不再查')
+  clock += 5 * 60 * 1000
+  assert.deepEqual(await ids(), ['825411', '825412'], '第一次查到停播，先留着')
+  clock += 2 * 60 * 1000
+  await ids()
+  assert.equal(entryVisits(), 4, '两次停播要隔开 5 分钟以上')
+  clock += 5 * 60 * 1000
+  assert.deepEqual(await ids(), ['825412'], '连续两次停播，不再列出')
+  const settled = state.calls.length
+  clock += 10 * 60 * 1000
+  assert.deepEqual(await ids(), ['825412'])
+  assert.ok(!state.calls.slice(settled).some(raw => raw.includes('/play/')), '认定打完的不再查')
+})
+
+test('入口页都打不开、或打开了却没列线路（被拦、改版）时查不清，不当成已打完', async () => {
+  const state = { allBlocked: true }
+  const site = mockSite(state)
+  const noLines = async (raw, options) => (raw.includes('/play/steam') ? new Response('<html>请稍候</html>') : site(raw, options))
+  // 入口页能开、线路页全被拒：和起播时一样算这个入口不通，不算打完
+  const linesBlocked = async (raw, options) => {
+    if (raw.includes('/play/steam')) return new Response(entryHtml)
+    return raw.includes('/play/') ? new Response('blocked', { status: 403 }) : site(raw, options)
+  }
+  for (const fetchImpl of [site, noLines, linesBlocked]) {
+    let clock = Date.parse('2026-10-31T23:41:00+08:00')
+    const provider = createProvider({ fetchImpl, now: () => clock, decode: decodeMock })
+    for (let round = 0; round < 3; round++, clock += 10 * 60 * 1000) {
+      assert.deepEqual((await provider.discover()).map(match => match.id), ['825411', '825412'])
+    }
+  }
+})
+
+test('正在看的场次不用查；查到一次停播后有人播成功，从头算', async () => {
+  const state = {}
+  let clock = Date.parse('2026-10-31T23:41:00+08:00')
+  const provider = createProvider({ fetchImpl: mockSite(state), now: () => clock, decode: decodeMock })
+  await provider.resolve('825411')
+  const before = state.calls.length
+  clock += 5 * 1000
+  assert.equal((await provider.discover()).length, 2)
+  assert.ok(!state.calls.slice(before).some(raw => raw.includes('/play/')), '播放器还在拉清单，不用再打一遍站点')
+
+  state.streamEnded = true
+  clock += 10 * 60 * 1000
+  await provider.discover()
+  state.streamEnded = false
+  clock += 60 * 1000
+  await provider.resolve('825411')
+  state.streamEnded = true
+  clock += 10 * 60 * 1000
+  assert.equal((await provider.discover()).length, 2, '中间播成功过，这次停播只算第一次')
 })
 
 test('线路 1080p 的 pao 优先，其余按站点顺序，sm.html 放最后，注释掉的和空线路不算', () => {
@@ -387,7 +460,7 @@ test('重挑时入口被拒，继续用手上的线路', async () => {
   clock += 5 * 60 * 1000
   const blocked = async (raw, options) => (raw.includes('/play/steam') ? new Response('', { status: 403 }) : site.fetchImpl(raw, options))
   const seeded = createProvider({ ...site, fetchImpl: blocked, now: () => clock })
-  await assert.rejects(seeded.resolve('825411'), /大陆或香港/, '手上没有结果时照常报错')
+  await assert.rejects(seeded.resolve('825411'), /HTTP 403/, '手上没有结果时照常报错')
   assert.equal((await provider.resolve('825411')).line, '/play/mgxl/?id=1&id2=')
 })
 
@@ -403,6 +476,27 @@ test('入口域名谁先回用谁，挂住的域名不拖慢起播', async () =>
   assert.equal(chosen?.line, '/play/mgxl/?id=1&id2=')
 })
 
+test('最快的入口能列出线路但没有清单，继续使用另一个入口的相对线路地址', async () => {
+  const site = lineSite({ mgxl: 720 })
+  const siteConfig = async () => ({
+    homeUrls: ['https://dead.example.com/'],
+    playHosts: ['http://empty.example.com', 'http://open.example.com'],
+  })
+  const fetchImpl = async (raw, options) => {
+    const url = new URL(raw)
+    if (url.hostname === 'empty.example.com') {
+      return new Response(url.pathname.startsWith('/play/steam') ? '<a data-play="/play/offline/"></a>' : '')
+    }
+    if (url.hostname === 'open.example.com' && url.pathname.startsWith('/play/steam')) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    return site.fetchImpl(raw, options)
+  }
+  const stream = await createProvider({ ...site, fetchImpl, siteConfig }).resolve('825411')
+  assert.equal(stream.line, '/play/mgxl/?id=1&id2=')
+  assert.equal(stream.height, 720)
+})
+
 test('流结束后重新解析，解不出时报清楚并短暂记住失败', async () => {
   const state = {}
   let clock = 1_000_000
@@ -411,16 +505,16 @@ test('流结束后重新解析，解不出时报清楚并短暂记住失败', as
   await provider.resolve('825411')
   state.streamEnded = true
   clock += 61 * 1000
-  await assert.rejects(provider.resolve('825411'), /暂无可用线路/)
+  await assert.rejects(provider.resolve('825411'), /未取得可用的直播清单/)
   const before = state.calls.length
-  await assert.rejects(provider.resolve('825411'), /暂无可用线路/)
+  await assert.rejects(provider.resolve('825411'), /未取得可用的直播清单/)
   assert.equal(state.calls.length, before, '失败冷却内不打上游')
 })
 
-test('入口全部 403 时说明要换网络，首页打不开时用兜底结构', async () => {
+test('入口全部 403 时报告上游拒绝访问，首页打不开时用兜底结构', async () => {
   const blocked = createProvider({ fetchImpl: mockSite({ allBlocked: true }), decode: decodeMock })
   await blocked.discover()
-  await assert.rejects(blocked.resolve('825411'), /大陆或香港/)
+  await assert.rejects(blocked.resolve('825411'), /HTTP 403/)
 
   const fetchImpl = async raw => new URL(raw).pathname === '/index.js' ? new Response(listScript) : new Response('', { status: 502 })
   assert.equal((await createProvider({ fetchImpl, now: beforeMatches }).discover()).length, 2)
@@ -442,5 +536,6 @@ test('模块登记：默认关闭、频道走清单中继，resolve 出错不抛
   assert.deepEqual([played.url, played.manifestText, played.manifestUrl], [stream, liveManifest, stream])
   const failed = await extractor.resolve('websports-825411', { fetchImpl: mockSite({ allBlocked: true }), decode: decodeMock })
   assert.equal(failed.url, '')
-  assert.match(failed.desc, /大陆或香港/)
+  assert.equal(failed.status, 503)
+  assert.match(failed.desc, /HTTP 403/)
 })

@@ -137,6 +137,42 @@ export function resolveCatchup(header, line) {
   return sanitizeCatchup(merged)
 }
 
+// 靠 catchup-source 拼回看地址的模式。shift、flussonic、xc 等由播放器按自己的规则改写地址，不读模板
+const TEMPLATE_MODES = new Set(['default', 'append'])
+
+/**
+ * 订阅源卡片上填的回看设置（字段与频道同名，存在订阅源对象上）。只有两种：
+ *  - catchup="none"：本源不支持回看；
+ *  - 填了模板：完整网址按 default，其余（? / & 开头）按 append。模式不让用户选，
+ *    选错了（append 配完整网址）会拼出死链。
+ * 只填了天数、没填模板的视同没设：频道照样拼咪咕模板，光有天数没用。
+ */
+export function sourceCatchupDefaults(source) {
+  const { catchup, catchupDays, catchupSource } = sanitizeCatchup(source)
+  if (catchup === 'none') return { catchup }
+  if (!catchupSource) return {}
+  return {
+    catchup: ABSOLUTE_URL.test(catchupSource) ? 'default' : 'append',
+    ...(catchupDays ? { catchupDays } : {}),
+    catchupSource,
+  }
+}
+
+/**
+ * 订阅里的一个频道套上订阅源卡片上的回看设置（返回清洗后的回看字段）。
+ *
+ * 订阅自己写了回看的频道保持原样：写了模板的，写了不用模板的模式（shift 等）或 none 的。
+ * 只写了 default / append 却没给模板的，输出后要拼订阅头的咪咕模板，照样回看不了，
+ * 也换成卡片上的设置。只写了天数的，天数以订阅为准。
+ */
+export function withSourceCatchup(channel, source) {
+  const own = sanitizeCatchup(channel)
+  const fallback = sourceCatchupDefaults(source)
+  if (!fallback.catchup) return own
+  if (own.catchupSource || (own.catchup && !TEMPLATE_MODES.has(own.catchup))) return own
+  return sanitizeCatchup({ ...fallback, ...(own.catchupDays ? { catchupDays: own.catchupDays } : {}) })
+}
+
 /**
  * 渲染成 EXTINF 属性片段（含前导空格）；没有声明时返回空串，输出与改动前逐字节一致。
  */
@@ -145,4 +181,134 @@ export function renderCatchupAttrs(channel) {
   return (catchup ? ` catchup="${catchup}"` : '')
     + (catchupDays ? ` catchup-days="${catchupDays}"` : '')
     + (catchupSource ? ` catchup-source="${catchupSource}"` : '')
+}
+
+/** 订阅文件头的回看声明（咪咕模板）。updateData 与 generateM3u8 写文件头、兜底补写都用这一份 */
+export const HEADER_CATCHUP = Object.freeze({
+  catchup: 'append',
+  catchupSource: '?playbackbegin=${(b)yyyyMMddHHmmss}&playbackend=${(e)yyyyMMddHHmmss}',
+})
+
+/**
+ * 兼容版订阅 `?catchup=shift`（issue #265）用的回看声明。
+ *
+ * Kodi IPTV Simple 不认 `${(b)yyyyMMddHHmmss}` 这种模板，IPTVnator 不认 append 模式、没天数就不给回看。
+ * 两家（以及 TiviMate 等）都认 SIPTV 式的 shift：播放器自己在频道地址后拼 `utc=节目开始&lutc=现在`
+ * （Unix 秒，已有 `?` 就用 `&`），服务端由 normalizeCatchupParams 换成咪咕要的北京时间。
+ * 天数按咪咕回看窗口（滚动 168 小时）。
+ */
+export const SHIFT_CATCHUP = Object.freeze({ catchup: 'shift', catchupDays: 7 })
+
+// 我们自己写出的回看属性（renderCatchupAttrs 只写这三个，值里没有引号和空白）
+const OWN_CATCHUP_ATTRS = / (?:catchup|catchup-days|catchup-source)="[^"\s]*"/g
+
+/**
+ * 把一份 M3U 的回看声明改成 shift 版（SHIFT_CATCHUP）。
+ *
+ * 只改「用咪咕模板回看」的频道：行内没写回看、继承文件头的，和行内显式写了咪咕模板的
+ * （createCatchupRenderer 补写的那份）。第三方订阅自带的模板、shift 等其它模式、none 一概不动。
+ * 每个改到的频道都在行内写明，不靠文件头继承：IPTVnator 只看频道行。行内写了天数的保留天数。
+ */
+export function toShiftCatchupPlaylist(content) {
+  const miguAttrs = renderCatchupAttrs(HEADER_CATCHUP)
+  const shiftAttrs = renderCatchupAttrs(SHIFT_CATCHUP)
+  return String(content).split('\n').map(line => {
+    if (/^﻿?#EXTM3U/i.test(line)) {
+      const rest = line.replace(miguAttrs, '')
+      return / catchup="/.test(rest) ? rest : rest + shiftAttrs
+    }
+    if (!line.startsWith('#EXTINF:')) return line
+    const own = parseCatchupAttrs(line)
+    const usesMigu = own.catchupSource
+      ? own.catchupSource === HEADER_CATCHUP.catchupSource && (!own.catchup || TEMPLATE_MODES.has(own.catchup))
+      : !own.catchup || TEMPLATE_MODES.has(own.catchup)
+    if (!usesMigu) return line
+    const attrs = renderCatchupAttrs({ ...SHIFT_CATCHUP, ...(own.catchupDays ? { catchupDays: own.catchupDays } : {}) })
+    return line.replace(OWN_CATCHUP_ATTRS, '').replace(/^(#EXTINF:[^\s,]+)/, `$1${attrs}`)
+  }).join('\n')
+}
+
+// 咪咕回看参数是北京时间（UTC+8，无夏令时）的 yyyyMMddHHmmss
+const BEIJING_OFFSET_MS = 8 * 3600 * 1000
+// 播放器没展开的模板占位符：`${(b)…}`、`{utc}`、`${start}` 之类。时间参数正常只有数字
+const UNEXPANDED = /[{}$]/
+// shift 式与 Kodi / TiviMate 模板里常见的 Unix 时间戳参数名
+const UNIX_START_KEYS = ['utc', 'start']
+const UNIX_END_KEYS = ['utcend', 'end']
+const UNIX_NOW_KEYS = ['lutc']
+
+function beijingStamp(seconds) {
+  return new Date(seconds * 1000 + BEIJING_OFFSET_MS).toISOString().slice(0, 19).replace(/\D/g, '')
+}
+
+/** Unix 时间戳：10 位上下按秒，13 位按毫秒；其它写法不认 */
+function unixSeconds(raw) {
+  if (typeof raw !== 'string') return undefined
+  if (/^\d{9,10}$/.test(raw)) return Number(raw)
+  if (/^\d{13}$/.test(raw)) return Math.floor(Number(raw) / 1000)
+  return undefined
+}
+
+function firstOf(search, keys) {
+  for (const key of keys) if (search.has(key)) return search.get(key)
+  return undefined
+}
+
+/**
+ * 播放请求里的回看参数整理成咪咕认的样子（issue #265），返回 { entries, dropped, converted }：
+ *  - 值或参数名里带没展开的模板占位符的参数丢掉（dropped 记参数名）。以前原样拼给咪咕，
+ *    上游回 nginx 400 网页；丢掉后两个时间都没了，按直播播。
+ *  - 没有 playbackbegin、有 Unix 时间戳 utc / start 的，换成北京时间 playbackbegin；
+ *    结束取 utcend / end，没有就取 lutc（shift 式的「现在」），再没有就用当前时间。
+ *    咪咕从开始时间起最多给 8 小时，结束给到「现在」也没关系。结束不晚于开始的不换，按直播播。
+ *    换过的 Unix 参数不再转给上游。
+ * entries 是解码后的 [键, 值] 列表，调用方照旧裸拼进上游地址（不能重新编码，见 appUtils.channel）。
+ */
+export function normalizeCatchupParams(params, nowMs = Date.now()) {
+  const search = new URLSearchParams(params)
+  const dropped = []
+  for (const [key, value] of [...search]) {
+    if ((UNEXPANDED.test(key) || UNEXPANDED.test(value)) && !dropped.includes(key)) {
+      dropped.push(key)
+      search.delete(key)
+    }
+  }
+  let converted = false
+  const start = unixSeconds(firstOf(search, UNIX_START_KEYS))
+  if (!search.has('playbackbegin') && start !== undefined) {
+    const end = unixSeconds(firstOf(search, UNIX_END_KEYS))
+      ?? unixSeconds(firstOf(search, UNIX_NOW_KEYS))
+      ?? Math.floor(nowMs / 1000)
+    for (const key of [...UNIX_START_KEYS, ...UNIX_END_KEYS, ...UNIX_NOW_KEYS]) search.delete(key)
+    if (end > start) {
+      search.delete('playbackend')
+      search.set('playbackbegin', beijingStamp(start))
+      search.set('playbackend', beijingStamp(end))
+      converted = true
+    }
+  }
+  return { entries: [...search], dropped, converted }
+}
+
+/**
+ * 一份播放列表用一个，按输出顺序逐行调用，返回该行的回看属性片段。
+ *
+ * 行内没写回看的频道按 M3U 语义继承文件头。可有的播放器把上一行的行内声明带到后面没写的行上：
+ * 一个 catchup="none"（央视频等不支持回看的模块）之后，靠文件头回看的咪咕频道全都回看不了
+ * （2026-12-04 群里报酷9，咪咕与央视频合并的央视组从央视频那台起往下都不能回看）。
+ * 所以从第一条行内声明之后，行内缺的字段按文件头补写出来：没写模式补 append，
+ * 拼模板的模式没写模板补咪咕模板。第一条声明之前的行照旧不写，没有任何行内声明的列表输出不变。
+ */
+export function createCatchupRenderer() {
+  let declared = false
+  return channel => {
+    const own = sanitizeCatchup(channel)
+    if (!declared) {
+      declared = Object.keys(own).length > 0
+      return renderCatchupAttrs(own)
+    }
+    const filled = { ...own, catchup: own.catchup || HEADER_CATCHUP.catchup }
+    if (TEMPLATE_MODES.has(filled.catchup) && !filled.catchupSource) filled.catchupSource = HEADER_CATCHUP.catchupSource
+    return renderCatchupAttrs(filled)
+  }
 }

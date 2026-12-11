@@ -5,11 +5,15 @@ import fetch from 'node-fetch'
 import { CHANNELS } from './channels.js'
 
 export const AUTH_HOST = 'feiying.litenews.cn'
+// 2026-12-01 起频道页不再写死密钥（mxpx / aly 为空串），网页播放器加载时同步请求这个接口取密钥
+const KEY_URL = `https://${AUTH_HOST}/api/v1/auth/pulse`
+const KEY_RETRY_MS = 60 * 1000
 const CHANNEL_TTL_MS = 4 * 60 * 60 * 1000
 const CHANNEL_RETRY_MS = 60 * 1000
 const STREAM_REFRESH_MS = 30 * 60 * 1000
 const STREAM_HARD_TTL_MS = 110 * 60 * 1000
 const STREAM_RETRY_MS = 60 * 1000
+const SHORT_STREAM_TTL_MS = 15 * 1000
 const ZERO_IV = Buffer.alloc(16, 0x30)
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -19,6 +23,15 @@ let channelCache = null
 let channelPending = null
 const streamCache = new Map()
 const streamPending = new Map()
+let keyRetryAt = 0
+
+// feiying.litenews.cn 前面是腾讯 EdgeOne，567 是它的「已被站点的安全策略拦截」页。
+// 12-03 实测：大陆出口取密钥正常，香港、日本、美国、德国出口一律 567，换地址接口也一样。
+function httpFailure(status) {
+  return status === 567
+    ? '被官网防火墙拦截（HTTP 567），通常是服务器不在中国大陆网络（在境外、香港，或出网走了境外代理）'
+    : `HTTP ${status}`
+}
 
 function pageUrl(slug) {
   return `https://v.iqilu.com/live/${slug}/`
@@ -29,20 +42,34 @@ function capture(html, name) {
   return pattern.exec(String(html || ''))?.[1]?.trim() || ''
 }
 
-function validAuth(auth) {
+function validEndpoint(raw) {
   try {
-    const endpoint = new URL(auth.endpoint)
+    const endpoint = new URL(String(raw || ''))
     return endpoint.protocol === 'https:'
       && endpoint.hostname === AUTH_HOST
       && endpoint.pathname === '/api/v1/auth/exchange'
-      && Buffer.byteLength(auth.signSecret, 'utf8') === 16
-      && Buffer.byteLength(auth.aesKey, 'utf8') === 16
   } catch {
     return false
   }
 }
 
-/** 从官方频道页读取页面 ID 与网页播放器公开携带的鉴权参数。 */
+function validKeys(auth) {
+  return Buffer.byteLength(String(auth?.signSecret || ''), 'utf8') === 16
+    && Buffer.byteLength(String(auth?.aesKey || ''), 'utf8') === 16
+}
+
+function validAuth(auth) {
+  return validEndpoint(auth?.endpoint) && validKeys(auth)
+}
+
+function withKeys(row, keys) {
+  return { ...row, auth: { endpoint: row.auth.endpoint, signSecret: keys.signSecret, aesKey: keys.aesKey } }
+}
+
+/**
+ * 从官方频道页读取页面 ID 与 exchange 接口地址。页面仍写着合法密钥就一并带上；
+ * 没写（现行页面是空串）时密钥留空，由 fetchChannelList 向 pulse 接口补齐。
+ */
 export function parseChannelPage(html, definition) {
   const channel = definition || {}
   const id = capture(html, '_pdCid')
@@ -56,8 +83,35 @@ export function parseChannelPage(html, definition) {
   }
   if (!/^\d{1,8}$/.test(id)) throw new Error(`${channel.slug || '未知'} 页面没有有效频道 ID`)
   if (pageName !== channel.pageName) throw new Error(`${channel.slug || id} 页面频道名不符合预期`)
-  if (!validAuth(auth)) throw new Error(`${channel.slug || id} 页面鉴权参数不符合预期`)
-  return { ...channel, id, auth }
+  if (!validEndpoint(auth.endpoint)) throw new Error(`${channel.slug || id} 页面鉴权接口不符合预期`)
+  return { ...channel, id, auth: validKeys(auth) ? auth : { endpoint: auth.endpoint, signSecret: '', aesKey: '' } }
+}
+
+/** 官网播放器同款密钥接口：data.a 是 AES 密钥（页面变量 aly），data.b 是签名密钥（mxpx）。 */
+export async function fetchAuthKeys({ timeoutMs = 10000, fetchImpl = fetch } = {}) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetchImpl(KEY_URL, {
+      headers: {
+        'User-Agent': UA,
+        Origin: 'https://v.iqilu.com',
+        Referer: 'https://v.iqilu.com/',
+        Accept: '*/*',
+      },
+      signal: controller.signal,
+    })
+    if (!response.ok) throw new Error(httpFailure(response.status))
+    const payload = JSON.parse(await response.text())
+    const keys = { signSecret: String(payload?.data?.b || ''), aesKey: String(payload?.data?.a || '') }
+    if (Number(payload?.code) !== 1 || !validKeys(keys)) throw new Error('返回中没有有效密钥')
+    return keys
+  } catch (error) {
+    const reason = error?.name === 'AbortError' ? `超时 ${timeoutMs}ms` : (error?.message || String(error))
+    throw new Error(`山东齐鲁网播放密钥获取失败：${reason}`)
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 async function requestPage(definition, { timeoutMs = 10000, fetchImpl = fetch } = {}) {
@@ -68,7 +122,7 @@ async function requestPage(definition, { timeoutMs = 10000, fetchImpl = fetch } 
       headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
       signal: controller.signal,
     })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    if (!response.ok) throw new Error(httpFailure(response.status))
     return parseChannelPage(await response.text(), definition)
   } catch (error) {
     const reason = error?.name === 'AbortError' ? `超时 ${timeoutMs}ms` : (error?.message || String(error))
@@ -85,7 +139,9 @@ export async function fetchChannelList(options = {}) {
     if (ids.has(row.id)) throw new Error(`山东齐鲁网频道 ID 重复：${row.name}（${row.id}）`)
     ids.add(row.id)
   }
-  return rows
+  if (rows.every(row => validKeys(row.auth))) return rows
+  const keys = await fetchAuthKeys(options)
+  return rows.map(row => validKeys(row.auth) ? row : withKeys(row, keys))
 }
 
 export function buildChannels(rows) {
@@ -192,7 +248,7 @@ export async function fetchLiveStream(row, { timeoutMs = 10000, fetchImpl = fetc
       body: request.body,
       signal: controller.signal,
     })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    if (!response.ok) throw new Error(httpFailure(response.status))
     const payload = decryptExchangeResponse(await response.text(), row.auth.aesKey)
     if (Number(payload?.code) !== 1 || !validStreamUrl(payload?.data)) {
       throw new Error(payload?.msg || payload?.message || '返回中没有可用 HLS')
@@ -206,6 +262,25 @@ export async function fetchLiveStream(row, { timeoutMs = 10000, fetchImpl = fetc
   }
 }
 
+/**
+ * 换地址失败后重取一次密钥，防官网轮换：密钥没变就不重试（失败另有原因），
+ * 变了就更新整份频道缓存并返回带新密钥的这一行。全模块 60 秒内最多查一次。
+ */
+async function refreshKeysAfterFailure(row, options = {}) {
+  const now = Number(options.now ?? Date.now())
+  if (keyRetryAt > now) return null
+  keyRetryAt = now + KEY_RETRY_MS
+  let keys
+  try {
+    keys = await fetchAuthKeys(options)
+  } catch {
+    return null
+  }
+  if (keys.signSecret === row.auth?.signSecret && keys.aesKey === row.auth?.aesKey) return null
+  if (channelCache) channelCache.rows = channelCache.rows.map(item => withKeys(item, keys))
+  return withKeys(row, keys)
+}
+
 async function cachedLiveStream(row, options = {}) {
   const now = Number(options.now ?? Date.now())
   const key = row.slug
@@ -216,11 +291,21 @@ async function cachedLiveStream(row, options = {}) {
   let pending = streamPending.get(key)
   if (!pending) {
     pending = fetchLiveStream(row, options)
+      .catch(async error => {
+        const refreshed = await refreshKeysAfterFailure(row, options)
+        if (!refreshed) throw error
+        return fetchLiveStream(refreshed, options)
+      })
       .then(url => {
+        const { hostname } = new URL(url)
+        // streamlive302 的新闻台入口签名很短，过期后旧地址会回 403。
+        const shortLived = hostname === 'streamlive302.iqilu.com'
         const entry = {
           url,
-          refreshAt: now + STREAM_REFRESH_MS,
-          hardExpiresAt: now + STREAM_HARD_TTL_MS,
+          // tstreamlive302 的清单和分片经主项目转发可播，部分播放器直连会收到 403。
+          proxyHls: hostname === 'tstreamlive302.iqilu.com',
+          refreshAt: now + (shortLived ? SHORT_STREAM_TTL_MS : STREAM_REFRESH_MS),
+          hardExpiresAt: now + (shortLived ? SHORT_STREAM_TTL_MS : STREAM_HARD_TTL_MS),
           retryAt: 0,
         }
         streamCache.set(key, entry)
@@ -255,6 +340,7 @@ export async function resolveChannel(ref, ctx = {}) {
     })
     return {
       url: stream.url,
+      proxyHls: stream.proxyHls,
       desc: stream.staleFallback
         ? `${definition.name}播放鉴权暂时失败，沿用上一份可用地址`
         : `${definition.name}播放地址获取成功`,
@@ -269,4 +355,5 @@ export function clearCache() {
   channelPending = null
   streamCache.clear()
   streamPending.clear()
+  keyRetryAt = 0
 }
