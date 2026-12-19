@@ -2270,6 +2270,9 @@
         .ch-status-legend .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
         /* 顶部内联订阅地址栏（issue #38：免点编辑即可复制） */
+        .subscription-help { margin-top: 8px; color: var(--ui-text-secondary); font-size: 13px; line-height: 1.7; }
+        .subscription-help summary { cursor: pointer; color: var(--ui-text); font-weight: 500; }
+        .subscription-help ol { margin: 6px 0; padding-left: 1.5em; }
         .subscribe-bar {
             display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
             background: var(--ui-info-soft); border: 1px solid var(--ui-info-line); border-radius: 6px;
@@ -3095,6 +3098,8 @@
         .ch-status-legend .dot { width: 6px; height: 6px; flex-shrink: 0; }
         .dot.ok { background: var(--ui-text-secondary); }
         .dot.no { background: #d46a70; }
+        .dot.expired { background: var(--ui-warning); }
+        .dot.empty { background: transparent; border: 1px solid var(--ui-warning); }
         .my-playlist-groups { gap: 18px; padding: 0 3px 4px 0; scrollbar-width: thin; scrollbar-color: var(--ui-line-strong) transparent; }
         .my-playlist-group, .group { padding: 18px; border: 1px solid var(--ui-line); border-radius: var(--ui-radius-card); background: var(--ui-surface); box-shadow: none; }
         .my-playlist-group-header { margin-bottom: 13px; padding-bottom: 12px; border-bottom-color: var(--ui-line); }
@@ -3906,6 +3911,29 @@
             .my-playlist-detail-actions { flex: 1 1 100%; max-width: none; justify-content: flex-start; }
             .external-detail-wrap { grid-template-columns: 1fr 250px; }
         }
+        /* 窗口较矮（多数笔记本）时压缩「我的频道」：标题、订阅地址、分组工具少占高度，频道行变矮，
+           省下的都留给频道列表（issue #286）。768 以下整页滚动，不需要。 */
+        @media (min-width: 769px) and (max-height: 900px) {
+            .my-playlist-container { row-gap: 12px; }
+            .my-playlist-header-row { min-height: 0; padding-bottom: 10px; }
+            .subscribe-bar { padding-block: 7px; }
+            .subscription-help { margin-top: 4px; }
+            .my-playlist-detail-header { margin-bottom: 10px; padding: 0 0 8px; }
+            .my-playlist-detail-info { gap: 3px; }
+            .group-action-grid { row-gap: 4px; }
+            .my-playlist-channels { gap: 6px 9px; }
+            .my-playlist-channel { min-height: 42px; padding-block: 5px; }
+        }
+        /* 宽度放得下时，「第一次用？」收到订阅地址右边，不再单占一行；展开后仍在下面整行显示。
+           再窄放进去会把订阅地址挤成两行，反而更高 */
+        @media (min-width: 1320px) and (max-height: 900px) {
+            .my-playlist-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 16px; }
+            .my-playlist-header-row, .subscription-help[open],
+            .my-playlist-header:has(.subscription-help[open]) .subscribe-bar { grid-column: 1 / -1; }
+            .subscription-help { margin-top: 0; }
+            .subscription-help[open] { margin-top: 6px; }
+            .subscription-help summary { white-space: nowrap; }
+        }
         @media (max-width: 900px) {
             body { padding: 0 20px 20px; }
             .header-shell { --header-inset: 0px; }
@@ -4092,6 +4120,8 @@
             background: var(--ui-glass-card);
             box-shadow: var(--ui-shadow-card);
         }
+        .playback-diagnostics summary { cursor: pointer; color: var(--ui-text); font-size: 15px; font-weight: 700; }
+        .diagnostic-report { white-space: pre-line; font-size: 14px; line-height: 1.8; color: var(--ui-text); }
         .channel-detail-section + .channel-detail-section { margin-top: 14px; }
         .channel-detail-section h4 { margin: 0 0 14px; color: var(--ui-text); font-size: 15px; font-weight: 700; line-height: 1.4; }
         .channel-detail-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; margin: 0; }
@@ -4618,16 +4648,22 @@
                     <input type="text" id="groupRuleName" placeholder="例如 央视" style="width:100%;">
                 </div>
                 <div>
-                    <label for="groupRuleKeywords" style="display:block; font-size:12px; color:var(--ui-subtle); margin-bottom:6px;">关键字（逗号或换行分隔）</label>
+                    <label for="groupRuleKeywords" style="display:block; font-size:12px; color:var(--ui-subtle); margin-bottom:6px;">频道名关键字（逗号或换行分隔）</label>
                     <textarea id="groupRuleKeywords" class="rule-list-input" rows="5" placeholder="例如 CCTV, 央视" spellcheck="false"
-                              oninput="fitRuleListInput(this)" onkeydown="submitOnModEnter(event, addGroupRule)"></textarea>
-                    <div class="system-config-hint" style="margin:6px 0 0;">「未分组」里名字含其中任一关键字的频道，自动归到这个分组。Ctrl+Enter（Mac 上 ⌘+Enter）保存。</div>
+                              oninput="fitRuleListInput(this); syncGroupRuleSortState()" onkeydown="submitOnModEnter(event, addGroupRule)"></textarea>
+                    <div class="system-config-hint" style="margin:6px 0 0;">「未分组」里名字含其中任一关键字的频道，自动归到这个分组。</div>
                 </div>
                 <div>
-                    <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--ui-text); font-size:13px;">
+                    <label for="groupRuleGroupKeywords" style="display:block; font-size:12px; color:var(--ui-subtle); margin-bottom:6px;">原分组名关键字（逗号或换行分隔）</label>
+                    <textarea id="groupRuleGroupKeywords" class="rule-list-input" rows="3" placeholder="例如 体育, NBA" spellcheck="false"
+                              oninput="fitRuleListInput(this)" onkeydown="submitOnModEnter(event, addGroupRule)"></textarea>
+                    <div class="system-config-hint" style="margin:6px 0 0;">自定义订阅源里，原来的分组名含其中任一关键字的，整组归到这个分组，源以后新加的频道也跟着走；内置模块的分组不受影响。两栏至少填一栏，Ctrl+Enter（Mac 上 ⌘+Enter）保存。</div>
+                </div>
+                <div>
+                    <label id="groupRuleSortLabel" style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--ui-text); font-size:13px;">
                         <input type="checkbox" id="groupRuleSortByKeywords">组内按关键字顺序排列
                     </label>
-                    <div class="system-config-hint" style="margin:6px 0 0;">勾选后整个分组（含源自带分组、手动移进来的频道）按上面关键字的先后排，没匹配上的放后面，刷新也不乱；「我的频道」里这个分组就不能再手动拖了。</div>
+                    <div class="system-config-hint" style="margin:6px 0 0;">勾选后整个分组（含源自带分组、手动移进来的频道）按上面频道名关键字的先后排，没匹配上的放后面，刷新也不乱；「我的频道」里这个分组就不能再手动拖了。没填频道名关键字时不能勾。</div>
                 </div>
             </div>
             <div class="modal-actions form-modal-actions">
@@ -4886,6 +4922,15 @@
                             </div>
                         </div>
                         <div class="subscribe-bar" id="subscribeBar"></div>
+                        <details class="subscription-help">
+                            <summary>第一次用？把频道导入电视或手机</summary>
+                            <ol>
+                                <li>iPTV 在服务器上整理频道。先到「源管理」启用直播模块或添加自定义源，等频道更新完成。</li>
+                                <li>点上方「普通版」复制订阅地址。确保播放设备能访问这台服务器。</li>
+                                <li>在 Ceau Player、索映或其他支持 M3U 的播放器中添加网络订阅，粘贴并保存。任选一个播放器即可。需要单独设置节目单时，复制上方的 EPG 地址。</li>
+                            </ol>
+                            订阅地址可能含密码或令牌，请勿公开分享。
+                        </details>
                     </div>
                     <div class="my-playlist-left">
                         <div class="my-playlist-section">
@@ -4915,7 +4960,9 @@
                                     <b>配对状态</b>
                                     <span class="seg"><span class="dot ok"></span><span class="dot ok"></span> 左=节目单　右=台标</span>
                                     <span class="seg"><span class="dot ok"></span> 灰 已匹配</span>
-                                    <span class="seg"><span class="dot no"></span> 红 未匹配（点开频道详情可设别名修正）</span>
+                                    <span class="seg"><span class="dot expired"></span> 节目单已过期</span>
+                                    <span class="seg"><span class="dot empty"></span> 暂无节目</span>
+                                    <span class="seg"><span class="dot no"></span> 红 未匹配</span>
                                 </div>
                             </div>
                             <div class="my-playlist-detail-actions" id="detailActions"></div>
@@ -5097,7 +5144,7 @@
                 <div class="settings-editor-card" style="margin-top: 4px;">
                     <div>
                         <div style="font-size:16px; font-weight:600; color:var(--ui-text);">频道别名（统一命名规则）</div>
-                        <div class="system-config-hint">给上面的「统一频道显示名」加自定义规则：把若干<strong>别名</strong>都归到一个<strong>规范名</strong>下（如 规范名 <code>CCTV5体育</code>，别名 <code>央视5套, 体育频道</code>）。内置规则（CCTV 系列、清晰度后缀等）已覆盖大部分，这里只补兜不住的写法。保存后下次刷新播放列表即生效。</div>
+                        <div class="system-config-hint">给上面的「统一频道显示名」加自定义规则：把若干<strong>别名</strong>都归到一个<strong>规范名</strong>下（如 规范名 <code>CCTV5体育</code>，别名 <code>央视5套, 体育频道</code>）。内置规则（CCTV 系列、清晰度后缀等）已覆盖大部分，这里只补兜不住的写法。取消勾选可临时停用某条规则，不用删掉。保存后下次刷新播放列表即生效。</div>
                     </div>
                     <div style="margin-top:12px;">
                         <button type="button" class="btn btn-success" onclick="openAliasModal()">＋ 添加规则</button>
@@ -5109,7 +5156,7 @@
                     <div>
                         <div style="font-size:16px; font-weight:600; color:var(--ui-text);">去掉名称后缀</div>
                         <div class="system-config-hint">订阅源里同一个台常带不同后缀，如 <code>民視 HD</code>、<code>民視-1080P</code>、<code>民視(備用)</code>，名字不一样就成了几个台。在这里列出要去掉的后缀，名字末尾是这些后缀的频道，显示名去掉后缀；名字一样后，按名字合并线路的播放器会把它们合成一个台。<ol class="hint-list">
-                        <li>逗号或换行分隔，不分大小写；括号里的也认，写 <code>備用</code> 就能去掉 <code>(備用)</code>、<code>【備用】</code>。</li>
+                        <li>逗号或换行分隔，不分大小写；中英文括号里的也认，写 <code>備用</code> 就能去掉 <code>(備用)</code>、<code>【備用】</code>、<code>「備用」</code>、<code>《備用》</code>。</li>
                         <li>英文、数字后缀前面紧挨着英文或数字时不去，<code>4K</code> 不会把 <code>CCTV4K</code> 削成 <code>CCTV</code>。</li>
                         <li>只改显示名，节目单照旧匹配；手动重命名优先。不用开「统一频道显示名」。</li>
                         <li>保存后下次刷新播放列表即生效；清空后保存即停用。</li>
@@ -5128,11 +5175,13 @@
                 <div class="settings-editor-card" style="margin-top: 4px;">
                     <div>
                         <div style="font-size:16px; font-weight:600; color:var(--ui-text);">关键字自动分组</div>
-                        <div class="system-config-hint">自定义订阅源里没写分组的频道会落到「未分组」，每次刷新又回到未分组。这里按<strong>频道名关键字</strong>配规则：<ol class="hint-list">
-                        <li>名字含关键字的<strong>未分组</strong>频道自动归到对应分组，如 分组 <code>央视</code> ← 关键字 <code>CCTV, 央视</code>。</li>
+                        <div class="system-config-hint">自定义订阅源里没写分组的频道会落到「未分组」，每次刷新又回到未分组；自带的分组又可能分得太碎。这里配关键字规则，刷新也不丢：<ol class="hint-list">
+                        <li>频道名关键字：名字含关键字的<strong>未分组</strong>频道自动归到对应分组，如 分组 <code>央视</code> ← 关键字 <code>CCTV, 央视</code>。</li>
+                        <li>原分组名关键字：自定义订阅源里原来的分组名含关键字的，<strong>整组</strong>归到对应分组，如 分组 <code>体育</code> ← 原分组名 <code>体育, NBA</code>，「NBA直播」「体育赛事」都会并进来；内置模块的分组不受影响。</li>
                         <li>多条规则从上到下，首条命中生效。</li>
-                        <li>刷新也不丢；<strong>不影响源已分好的分组，手动移动优先</strong>。</li>
+                        <li><strong>手动移动、「我的频道」里给源分组改的名优先</strong>。</li>
                         <li>规则里勾「组内按关键字顺序排列」，整个分组就按关键字的先后排。</li>
+                        <li>取消规则前的勾选可临时停用，规则留着、位置不变，再勾上就恢复。</li>
                         <li>保存后下次刷新播放列表即生效。</li>
                     </ol></div>
                     </div>
@@ -5157,7 +5206,7 @@
                         </div>
                         <label style="display:flex; align-items:center; gap:6px; white-space:nowrap;">
                             <input type="checkbox" id="epgEnabled" onchange="setEpgEnabled(this.checked)">
-                            启用 EPG 聚合
+                            启用外部 EPG 聚合
                         </label>
                     </div>
                     <div style="margin-top:12px;">
@@ -5166,6 +5215,13 @@
 
                     <div id="epgSourceList" style="margin-top:14px;"></div>
 
+                    <details id="epgOfficialSettings" style="margin-top:16px; padding:12px 0; border-top:1px solid var(--ui-line); border-bottom:1px solid var(--ui-line);" hidden>
+                        <summary style="cursor:pointer; font-weight:600;">独立保留模块官方节目单 <span id="epgOfficialCount" style="color:var(--ui-subtle); font-weight:400;"></span></summary>
+                        <div class="system-config-hint">关闭直播模块后，勾选的模块仍会为播放列表中同名的频道补充节目单。只列出支持独立节目单的模块，不添加直播线路。关闭外部 EPG 聚合也有效。</div>
+                        <input type="search" id="epgOfficialSearch" aria-label="搜索节目单模块" placeholder="搜索模块名称或 ID" oninput="filterOfficialEpgModules()" style="width:100%; max-width:320px; margin:8px 0;">
+                        <fieldset id="epgOfficialList" aria-label="保留官方节目单的模块" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap:6px 12px; min-width:0; border:0; padding:0; margin:0; max-height:260px; overflow:auto;"></fieldset>
+                        <div class="system-config-hint" id="epgOfficialEmpty" hidden>没有匹配的模块</div>
+                    </details>
 
                     <div style="margin-top:14px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                         <button class="btn btn-sm" onclick="refreshEpgNow()">立即刷新并应用</button>
@@ -5296,7 +5352,7 @@
                                 <strong>当前版本</strong>
                             </div>
                             <div class="about-version-body">
-                                <span id="versionText">v5.14.0</span>
+                                <span id="versionText">v5.24.0</span>
                                 <button class="btn btn-sm" onclick="checkUpdate()" id="checkUpdateBtn">检查更新</button>
                             </div>
                             <div id="updateInfo" class="about-update-info" style="display: none;"></div>
@@ -7768,6 +7824,7 @@
                     if (!Array.isArray(epgConfig.sources)) epgConfig.sources = [];
                     // 只有 GET 会带 legacyUrls；增删改的响应不带，沿用上次的清单（它不会变）
                     if (Array.isArray(payload.legacyUrls)) epgLegacyUrls = payload.legacyUrls;
+                    if (Array.isArray(payload.officialModules)) epgOfficialModules = payload.officialModules;
                     if (typeof payload.defaultUrl === 'string') epgDefaultUrl = payload.defaultUrl;
                     renderEpgSources();
                 }
@@ -7781,6 +7838,48 @@
         // 源列表里只看得到一个偏低的「已匹配」数字或一行失败状态，看不出原因。
         let epgLegacyUrls = [];
         let epgDefaultUrl = '';
+        let epgOfficialModules = [];
+
+        function filterOfficialEpgModules() {
+            const query = document.getElementById('epgOfficialSearch').value.trim().toLowerCase();
+            let visible = 0;
+            for (const label of document.getElementById('epgOfficialList').children) {
+                const match = (label.textContent + ' ' + label.firstElementChild.value).toLowerCase().includes(query);
+                label.style.display = match ? 'flex' : 'none';
+                if (match) visible++;
+            }
+            document.getElementById('epgOfficialEmpty').hidden = visible > 0;
+        }
+
+        function renderOfficialEpgModules() {
+            const selected = new Set(epgConfig.officialModules || []);
+            document.getElementById('epgOfficialSettings').hidden = !epgOfficialModules.length;
+            const list = document.getElementById('epgOfficialList');
+            list.innerHTML = epgOfficialModules.map(m => `
+                <label style="align-items:center; gap:6px; padding:5px 0; cursor:pointer;">
+                    <input type="checkbox" value="${escapeHtml(m.id)}" ${selected.has(m.id) ? 'checked' : ''} onchange="setOfficialEpgModule(this)">
+                    ${escapeHtml(m.name)}
+                </label>`).join('');
+            document.getElementById('epgOfficialCount').textContent = '已选 ' + list.querySelectorAll(':checked').length + ' 个';
+            filterOfficialEpgModules();
+        }
+
+        async function setOfficialEpgModule(input) {
+            const list = document.getElementById('epgOfficialList');
+            list.disabled = true;
+            try {
+                const r = await epgPost({ action: 'setOfficialModule', id: input.value, enabled: input.checked });
+                if (!r.success) throw new Error(r.message || '保存失败');
+                epgConfig.officialModules = r.data.officialModules;
+                document.getElementById('epgOfficialCount').textContent = '已选 ' + list.querySelectorAll(':checked').length + ' 个';
+                toastSaved();
+            } catch (e) {
+                input.checked = !input.checked;
+                showStatus(e.message || '保存失败', 'error');
+            } finally {
+                list.disabled = false;
+            }
+        }
         function epgLegacyHint(s) {
             if (!s || !epgLegacyUrls.includes(String(s.url || '').trim())) return '';
             const suggest = epgDefaultUrl ? `建议把地址改成 <code>${escapeHtml(epgDefaultUrl)}</code>，或` : '建议';
@@ -7800,13 +7899,14 @@
 
         function renderEpgSources() {
             renderAlerts();   // EPG 源的失败 / 停用老源提醒
+            renderOfficialEpgModules();
             const box = document.getElementById('epgSourceList');
             if (!box) return;
             const cb = document.getElementById('epgEnabled');
             if (cb) cb.checked = epgConfig.enabled !== false;
             const sources = epgConfig.sources || [];
             if (!sources.length) {
-                box.innerHTML = '<div class="system-config-hint" style="margin:0;">暂无 EPG 源，点上方「＋ 添加 EPG 源」添加。</div>';
+                box.innerHTML = '<div class="system-config-hint" style="margin:0;">暂无外部 EPG 源，点上方「＋ 添加 EPG 源」添加。</div>';
                 return;
             }
             box.innerHTML = sources.map((s, i) => `
@@ -7840,7 +7940,7 @@
 
         async function setEpgEnabled(enabled) {
             const r = await epgPost({ action: 'setEnabled', enabled });
-            if (r.success) { epgConfig = r.data; renderEpgSources(); showStatus(enabled ? '已启用 EPG 聚合' : '已关闭 EPG 聚合', 'success'); }
+            if (r.success) { epgConfig = r.data; renderEpgSources(); showStatus(enabled ? '已启用外部 EPG 聚合' : '已关闭外部 EPG 聚合', 'success'); }
             else { showStatus(r.message || '操作失败', 'error'); loadEpgSources(); }
         }
 
@@ -8432,12 +8532,18 @@
 
         // ===== 频道别名（统一命名规则，issue #56）=====
         let aliasesData = {};
+        let aliasesDisabled = new Set();   // 停用的规范名（issue #273）；接口的 data 不管停没停用都是别名数组
+
+        function setAliasesFrom(p) {
+            aliasesData = p.data || {};
+            aliasesDisabled = new Set(Array.isArray(p.disabled) ? p.disabled : []);
+        }
 
         async function loadAliases() {
             try {
                 const res = await fetch(API_PREFIX + '/api/channel-aliases');
                 const p = await res.json();
-                if (p && p.success && p.data) { aliasesData = p.data || {}; renderAliases(); }
+                if (p && p.success && p.data) { setAliasesFrom(p); renderAliases(); }
             } catch (e) { console.error('加载频道别名失败', e); }
         }
 
@@ -8451,14 +8557,28 @@
             }
             box.innerHTML = keys.map(k => {
                 const aliases = Array.isArray(aliasesData[k]) ? aliasesData[k] : [];
-                return `<div style="border:1px solid var(--ui-line);border-radius:6px;padding:10px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                    <div style="min-width:0;"><strong>${escapeHtml(k)}</strong> <span style="color:var(--ui-subtle);font-size:12px;">←</span> <span style="font-size:13px;color:var(--ui-text-secondary);word-break:break-all;">${escapeHtml(aliases.join('、'))}</span></div>
+                const kEsc = k.replace(/'/g, "\\'");
+                const off = aliasesDisabled.has(k);
+                // 勾选框 = 启用 / 停用（issue #273），停用的整行变淡，同「用户」列表
+                return `<div style="border:1px solid var(--ui-line);border-radius:6px;padding:10px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;${off ? 'opacity:.6;' : ''}">
+                    <div style="min-width:0;"><label style="cursor:pointer;" title="勾选启用，取消勾选停用（规则留着，不生效）"><input type="checkbox" style="vertical-align:middle;margin:0 6px 0 0;" ${off ? '' : 'checked'} onchange="toggleAliasRule('${kEsc}', this.checked)"><strong>${escapeHtml(k)}</strong></label> <span style="color:var(--ui-subtle);font-size:12px;">←</span> <span style="font-size:13px;color:var(--ui-text-secondary);word-break:break-all;">${escapeHtml(aliases.join('、'))}</span>${off ? ' <span style="font-size:12px;color:var(--ui-subtle);white-space:nowrap;">· 已停用</span>' : ''}</div>
                     <div style="display:flex;gap:6px;flex-shrink:0;">
-                        <button class="btn btn-sm" onclick="editAliasRule('${k.replace(/'/g, "\\'")}')">编辑</button>
-                        <button class="btn btn-sm btn-danger" onclick="removeAliasRule('${k.replace(/'/g, "\\'")}')">删除</button>
+                        <button class="btn btn-sm" onclick="editAliasRule('${kEsc}')">编辑</button>
+                        <button class="btn btn-sm btn-danger" onclick="removeAliasRule('${kEsc}')">删除</button>
                     </div>
                 </div>`;
             }).join('');
+        }
+
+        async function toggleAliasRule(canonical, enabled) {
+            try {
+                const r = await aliasesPost({ action: 'toggleRule', canonical, enabled });
+                if (!r.success) { showStatus(r.message || '操作失败', 'error'); renderAliases(); return; }
+                setAliasesFrom(r); renderAliases();
+                showStatus(enabled ? '已启用，下次刷新播放列表生效' : '已停用，下次刷新播放列表生效', 'success');
+            } catch (e) {
+                showStatus('操作失败：' + e.message, 'error'); renderAliases();
+            }
         }
 
         async function aliasesPost(body) {
@@ -8485,7 +8605,7 @@
             const editing = document.getElementById('aliasNewCanonical').readOnly;
             const r = await aliasesPost({ action: 'setRule', canonical, aliases });
             if (r.success) {
-                aliasesData = r.data; renderAliases();
+                setAliasesFrom(r); renderAliases();
                 closeFormModal('aliasModal');
                 showStatus(editing ? '已保存，下次刷新播放列表生效' : '已添加规则，下次刷新播放列表生效', 'success');
             } else showStatus(r.message || '保存失败', 'error');
@@ -8507,7 +8627,7 @@
             const confirmed = await showConfirm('确定删除这条别名规则吗？');
             if (!confirmed) return;
             const r = await aliasesPost({ action: 'removeRule', canonical });
-            if (r.success) { aliasesData = r.data; renderAliases(); showStatus('已删除', 'success'); }
+            if (r.success) { setAliasesFrom(r); renderAliases(); showStatus('已删除', 'success'); }
             else showStatus(r.message || '删除失败', 'error');
         }
 
@@ -8597,18 +8717,27 @@
             const box = document.getElementById('groupRuleList');
             if (!box) return;
             if (!groupRulesData.length) {
-                box.innerHTML = '<div class="system-config-hint" style="margin:0;">还没有规则。添加后，名字含关键字的「未分组」频道会自动归到对应分组（刷新也不丢）。</div>';
+                box.innerHTML = '<div class="system-config-hint" style="margin:0;">还没有规则。添加后，名字含关键字的「未分组」频道、原分组名含关键字的自定义源分组会自动归到对应分组（刷新也不丢）。</div>';
                 return;
             }
             box.innerHTML = groupRulesData.map((r, i) => {
                 const kws = Array.isArray(r.keywords) ? r.keywords : [];
+                const gks = Array.isArray(r.groupKeywords) ? r.groupKeywords : [];
+                // 只有频道名关键字的老规则照旧只列关键字；填了原分组名的两样都标出来
+                const parts = [];
+                if (kws.length) parts.push((gks.length ? '频道名：' : '') + kws.join('、'));
+                if (gks.length) parts.push('原分组名：' + gks.join('、'));
                 const g = String(r.group || '');
                 const gEsc = g.replace(/'/g, "\\'");
                 // 上移/下移调整优先级（issue #69）：顺序即优先级，首条命中胜；顶/底禁用对应按钮
                 const upDisabled = i === 0 ? 'disabled style="opacity:.4;cursor:not-allowed;"' : '';
                 const downDisabled = i === groupRulesData.length - 1 ? 'disabled style="opacity:.4;cursor:not-allowed;"' : '';
-                return `<div style="border:1px solid var(--ui-line);border-radius:6px;padding:10px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                    <div style="min-width:0;"><span style="color:var(--ui-faint);font-size:12px;margin-right:6px;">${i + 1}.</span><strong>${escapeHtml(g)}</strong> <span style="color:var(--ui-subtle);font-size:12px;">←</span> <span style="font-size:13px;color:var(--ui-text-secondary);word-break:break-all;">${escapeHtml(kws.join('、'))}</span>${r.sortByKeywords ? ' <span style="font-size:12px;color:var(--ui-subtle);white-space:nowrap;">· 组内按关键字顺序排列</span>' : ''}</div>
+                // 勾选框 = 启用 / 停用（issue #273）：停用的留在原位、编号照排，再启用时优先级不变
+                const off = r.enabled === false;
+                const notes = [r.sortByKeywords ? '组内按关键字顺序排列' : '', off ? '已停用' : ''].filter(Boolean)
+                    .map(t => ` <span style="font-size:12px;color:var(--ui-subtle);white-space:nowrap;">· ${t}</span>`).join('');
+                return `<div style="border:1px solid var(--ui-line);border-radius:6px;padding:10px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;${off ? 'opacity:.6;' : ''}">
+                    <div style="min-width:0;"><label style="cursor:pointer;" title="勾选启用，取消勾选停用（规则留着，不生效）"><input type="checkbox" style="vertical-align:middle;margin:0 6px 0 0;" ${off ? '' : 'checked'} onchange="toggleGroupRule('${gEsc}', this.checked)"><span style="color:var(--ui-faint);font-size:12px;margin-right:6px;">${i + 1}.</span><strong>${escapeHtml(g)}</strong></label> <span style="color:var(--ui-subtle);font-size:12px;">←</span> <span style="font-size:13px;color:var(--ui-text-secondary);word-break:break-all;">${escapeHtml(parts.join('；'))}</span>${notes}</div>
                     <div style="display:flex;gap:6px;flex-shrink:0;">
                         <button class="btn btn-sm" title="上移（提高优先级）" onclick="moveGroupRule('${gEsc}', 'up')" ${upDisabled}>↑</button>
                         <button class="btn btn-sm" title="下移（降低优先级）" onclick="moveGroupRule('${gEsc}', 'down')" ${downDisabled}>↓</button>
@@ -8626,23 +8755,52 @@
             return res.json();
         }
 
+        async function toggleGroupRule(group, enabled) {
+            try {
+                const r = await groupRulesPost({ action: 'toggleRule', group, enabled });
+                if (!r.success) { showStatus(r.message || '操作失败', 'error'); renderGroupRules(); return; }
+                groupRulesData = r.data; renderGroupRules();
+                showStatus(enabled ? '已启用，下次刷新播放列表生效' : '已停用，下次刷新播放列表生效', 'success');
+            } catch (e) {
+                showStatus('操作失败：' + e.message, 'error'); renderGroupRules();
+            }
+        }
+
         function openGroupRuleModal() {
             const g = document.getElementById('groupRuleName');
             g.value = ''; g.readOnly = false;
             document.getElementById('groupRuleKeywords').value = '';
+            document.getElementById('groupRuleGroupKeywords').value = '';
             document.getElementById('groupRuleSortByKeywords').checked = false;
             document.getElementById('groupRuleModalTitle').textContent = '添加分组规则';
             document.getElementById('groupRuleSaveBtn').textContent = '添加规则';
             openFormModal('groupRuleModal', 'groupRuleName');
             fitRuleListInput(document.getElementById('groupRuleKeywords'));
+            fitRuleListInput(document.getElementById('groupRuleGroupKeywords'));
+            syncGroupRuleSortState();
+        }
+
+        // 组内排序只按频道名关键字排：没填频道名关键字时置灰（服务端同样不存这个开关）
+        function syncGroupRuleSortState() {
+            const box = document.getElementById('groupRuleSortByKeywords');
+            const label = document.getElementById('groupRuleSortLabel');
+            if (!box) return;
+            const empty = !document.getElementById('groupRuleKeywords').value.split(/[,，\n]/).some(s => s.trim());
+            box.disabled = empty;
+            if (empty) box.checked = false;
+            if (label) {
+                label.style.opacity = empty ? '.5' : '';
+                label.style.cursor = empty ? 'not-allowed' : 'pointer';
+            }
         }
 
         async function addGroupRule() {
             const group = document.getElementById('groupRuleName').value;
             const keywords = document.getElementById('groupRuleKeywords').value;
+            const groupKeywords = document.getElementById('groupRuleGroupKeywords').value;
             const editing = document.getElementById('groupRuleName').readOnly;
             const sortByKeywords = document.getElementById('groupRuleSortByKeywords').checked;
-            const r = await groupRulesPost({ action: 'setRule', group, keywords, sortByKeywords });
+            const r = await groupRulesPost({ action: 'setRule', group, keywords, sortByKeywords, groupKeywords });
             if (r.success) {
                 groupRulesData = r.data; renderGroupRules();
                 closeFormModal('groupRuleModal');
@@ -8657,11 +8815,14 @@
             const g = document.getElementById('groupRuleName');
             g.value = rule.group; g.readOnly = true;
             document.getElementById('groupRuleKeywords').value = (rule.keywords || []).join(', ');
+            document.getElementById('groupRuleGroupKeywords').value = (rule.groupKeywords || []).join(', ');
             document.getElementById('groupRuleSortByKeywords').checked = rule.sortByKeywords === true;
             document.getElementById('groupRuleModalTitle').textContent = `编辑「${rule.group}」`;
             document.getElementById('groupRuleSaveBtn').textContent = '保存修改';
             openFormModal('groupRuleModal', 'groupRuleKeywords');
             fitRuleListInput(document.getElementById('groupRuleKeywords'));
+            fitRuleListInput(document.getElementById('groupRuleGroupKeywords'));
+            syncGroupRuleSortState();
         }
 
         async function moveGroupRule(group, direction) {
@@ -9274,15 +9435,20 @@
             const merged = [...new Set([...existing, alias])];
             const r = await aliasesPost({ action: 'setRule', canonical, aliases: merged });
             if (r.success) {
-                aliasesData = r.data;
+                setAliasesFrom(r); renderAliases();
+                // 规范名那条规则停用着（issue #273）：别名照样记上，但要打开规则才生效，别让人以为白设了
+                if (aliasesDisabled.has(canonical)) {
+                    showStatus(`已把「${alias}」加到「${canonical}」，但这条规则已停用，到「设置 → 频道别名」勾选启用后生效`, 'info', 6000);
+                    return;
+                }
                 const { id, isDeleted } = currentChannelDetail;
                 showStatus(`已设别名「${alias}」→「${canonical}」，正在刷新配对状态…`, 'success');
                 try { await loadMyPlaylist(false); } catch (e) { /* 刷新失败不影响别名已保存 */ }
                 // 规范名在现有节目单里（咪咕 / 模块官方）的，重载列表就配上了；
                 // 要从外部 EPG 源补的，得等节目单重新生成，别让用户以为别名没生效。issue #144
-                const matched = myPlaylistOriginalData.some(g => g.channels.some(ch => ch.id === id && ch.epgMatched));
-                if (matched) {
-                    showStatus(`已设别名「${alias}」→「${canonical}」，节目单已配上`, 'success');
+                const updated = myPlaylistOriginalData.flatMap(g => g.channels).find(ch => ch.id === id);
+                if (updated?.epgName || updated?.epgMatched) {
+                    showStatus(`已设别名「${alias}」→「${canonical}」，${channelEpgStatus(updated).label}`, 'success');
                     if (currentChannelDetail && currentChannelDetail.id === id) showChannelDetail(id, isDeleted);
                 } else {
                     showStatus(`已设别名「${alias}」→「${canonical}」。节目单来自外部 EPG 源的，到「设置 → EPG 聚合」点「立即刷新并应用」，更新完成后生效`, 'success');
@@ -9297,9 +9463,9 @@
             try {
                 console.log('开始加载数据...');
                 
-                // 加载所有频道
-                console.log('请求频道列表...');
-                const channelsRes = await fetch(API_PREFIX + '/api/channels');
+                // 初次加载时只有自定义源的分组下拉框使用这份数据，频道明细由「我的频道」加载。
+                console.log('请求频道分组...');
+                const channelsRes = await fetch(API_PREFIX + '/api/channels?groupsOnly=1');
                 if (!channelsRes.ok) {
                     throw new Error(`频道API请求失败: ${channelsRes.status}`);
                 }
@@ -9366,8 +9532,9 @@
                 // 渲染所有内容
                 console.log('开始渲染页面...');
                 // renderChannels(); // 已移除所有频道UI
-                await loadMyPlaylist(); // 加载我的频道数据（因为默认显示此tab）
+                // 源卡片所需的配置都已就绪，不必等「我的频道」下载和渲染整份列表。
                 renderExternalSources();
+                await loadMyPlaylist();
                 renderSystemConfig();
                 initMiguBookmarklet(); // 初始化咪咕账号获取工具
                 console.log('页面渲染完成');
@@ -12040,8 +12207,8 @@ if(success){
         }
 
         /** 频道是否被逐条隐藏。key 必须带原始分组名——裸 ch.id 匹配不到任何东西（旧 bug）。 */
-        function isChannelHiddenById(groupName, channel) {
-            return (myPlaylistConfig.hiddenChannels || []).includes(`${groupName}::${channel.id}`);
+        function isChannelHiddenById(groupName, channel, hiddenIds) {
+            return hiddenIds.has(`${groupName}::${channel.id}`);
         }
 
         // 分组名里的分隔符：跨过它的前缀才算「一类分组」，免得把「央视」切成「央」这种荒唐前缀。
@@ -12085,13 +12252,14 @@ if(success){
          * 以前它们混在整组条目里，移动后再隐藏的台既没有单独一条、也恢复不出来。
          */
         function hiddenAreaGroups() {
+            const hiddenIds = new Set(myPlaylistConfig.hiddenChannels || []);
             const wholeGroups = (myPlaylistOriginalData || []).filter(g =>
                 !isSystemAnnouncementGroup(g) && isGroupHiddenByConfig(g.name)
             ).map(g => ({ ...g, channels: g.channels.filter(ch => !channelMovedTo(g.name, ch)) }));
             const partialGroups = (myPlaylistOriginalData || []).map(g => {
                 const wholeHidden = isGroupHiddenByConfig(g.name);   // 整组已隐藏：没移走的已在整组条目里，不再重复列
                 const channels = g.channels.filter(ch =>
-                    isChannelHiddenById(g.name, ch) && (!wholeHidden || channelMovedTo(g.name, ch))
+                    isChannelHiddenById(g.name, ch, hiddenIds) && (!wholeHidden || channelMovedTo(g.name, ch))
                 );
                 return channels.length > 0 ? { ...g, channels, isPartialDelete: true } : null;
             }).filter(Boolean);
@@ -12645,7 +12813,30 @@ if(success){
         }
         window.addEventListener('resize', fitMyPlaylistHeight);
 
-        // 频道列表「配对状态」双圆点（issue #62）：左=节目单(epgMatched) 右=台标。
+        function channelEpgStatus(channel) {
+            if (channel.epgStatus === 'expired') return { dot: 'expired', label: '节目单已过期' };
+            if (channel.epgStatus === 'empty') return { dot: 'empty', label: '暂无节目' };
+            if (channel.epgMatched) return { dot: 'ok', label: '节目单已匹配' };
+            return { dot: 'no', label: '未匹配节目单' };
+        }
+
+        function channelEpgSummary(channel) {
+            const details = channel.epgDetails;
+            if (!details) return '';
+            const parts = [`共 ${details.count} 个节目`];
+            if (details.source) parts.unshift(`来源 ${details.source}`);
+            if (details.count > 0) {
+                const format = new Intl.DateTimeFormat('zh-CN', {
+                    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+                    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+                });
+                parts.push(`${format.format(details.firstStart)} 至 ${format.format(details.lastStop)}（北京时间）`);
+            }
+            if (!channel.epgMatched) parts.push('频道已找到，请刷新节目单或检查节目单来源');
+            return `<p class="channel-detail-help">${escapeHtml(parts.join(' · '))}</p>`;
+        }
+
+        // 频道列表「配对状态」双圆点（issue #62）：左=节目单 右=台标。
         // 台标点用真实图片加载结果判定（灰=能加载到 / 红=加载失败或无图），比单看 logoStatus 更准。
         // 含义由上方常驻图例 + 每点 hover 文字说明；详情里仍有完整文字。
         function channelStatusDots(channel) {
@@ -12653,8 +12844,8 @@ if(success){
             if (isSystemAnnouncementChannel(channel) || dynamicSportsSource(channel)) return '';
             const base = window.location.origin + API_PREFIX;
             const src = channel.logo ? String(channel.logo).replace(/\$\{replace\}/g, base) : '';
-            const epgOk = !!channel.epgMatched;
-            const epgTip = epgOk ? ('节目单：已匹配' + (channel.epgName ? ' · ' + channel.epgName : '')) : '节目单：未匹配';
+            const epg = channelEpgStatus(channel);
+            const epgTip = epg.label + (channel.epgName ? ' · ' + channel.epgName : '');
             const logoTip = '台标：' + ({ local: '本地上传', source: '源自带', pack: '内置', auto: '公共库', none: '无' }[channel.logoStatus] || '未知');
             let logoDot;
             if (src) {
@@ -12666,7 +12857,7 @@ if(success){
                 logoDot = `<span class="dot no" title="台标：无"></span>`;
             }
             return `<span class="ch-status" aria-hidden="true">`
-                + `<span class="dot ${epgOk ? 'ok' : 'no'}" title="${escapeHtml(epgTip)}"></span>`
+                + `<span class="dot ${epg.dot}" title="${escapeHtml(epgTip)}"></span>`
                 + logoDot
                 + `</span>`;
         }
@@ -15120,7 +15311,73 @@ if(success){
                         <button class="btn" onclick="copyToClipboard(${urlArg}, '播放地址')">复制地址</button>
                     </div>
                 </section>
+                <details class="channel-detail-section playback-diagnostics" ontoggle="if (this.open) loadPlaybackDiagnostics(this)">
+                    <summary>播放诊断</summary>
+                    <p class="diagnostic-report" aria-live="polite"></p>
+                    <div class="channel-detail-buttons">
+                        <button class="btn" onclick="loadPlaybackDiagnostics(this.closest('details'))">刷新诊断</button>
+                        <button class="btn" disabled onclick="copyToClipboard(this.closest('details').querySelector('.diagnostic-report').textContent, '脱敏诊断')">复制脱敏诊断</button>
+                    </div>
+                    <p class="channel-detail-help">仅复制上方摘要。服务器显示最近 24 小时内各设备共享的记录，重启后清空。网页实测只保留本页最后一次试播，请先点「在页面里播放」。外部播放器的实际画质请在对应设备上查看。</p>
+                </details>
             `;
+        }
+
+        function diagnosticRef(rawUrl) {
+            // 只允许系统生成的单段频道引用，排除账号路径、外站地址和所有查询参数。
+            return String(rawUrl).match(/^\$\{replace\}\/(?:(?:proxy|relay)\/)?([a-z0-9][a-z0-9_-]{0,95}(?:\.(?:flv|m3u8|mp3|aac|mp4))?)(?:[?#]|$)/i)?.[1] || '';
+        }
+
+        function diagnosticReport(version, data, preview) {
+            const time = ms => new Date(ms).toLocaleString('zh-CN', { hour12: false });
+            const lines = ['iPTV 播放诊断 ' + (/^v?\d+(?:\.\d+){1,3}$/.test(version) ? version : '')];
+            if (data) {
+                const { source, account, login, quality, route, failure } = data;
+                lines.push('来源　' + source);
+                if (account) lines.push('服务器凭据　' + account);
+                if (login || quality) lines.push('缓存取流　' + [login, quality].filter(Boolean).join(' · '));
+                lines.push('最近路由　' + (route ? route.mode + ' · ' + time(route.time) : '暂无记录'));
+                lines.push('最近故障　' + (failure ? failure.stage + ' · ' + failure.reason + ' · ' + time(failure.time) : '暂无记录'));
+            } else {
+                lines.push(data === null ? '直连或其他地址，无法关联服务器记录' : '服务器记录暂时无法读取');
+            }
+            lines.push('网页实测　' + (preview?.size ? preview.size + ' · ' + time(preview.time) : '暂无画面尺寸'));
+            if (preview?.failed) lines.push('网页故障　' + preview.failed + ' · ' + time(preview.failedAt));
+            return lines.join('\n');
+        }
+
+        async function loadPlaybackDiagnostics(panel) {
+            const channel = currentChannelDetail;
+            if (!channel?.url) return;
+            const report = panel.querySelector('.diagnostic-report');
+            const copy = panel.querySelector('button:last-child');
+            const request = panel.requestId = (panel.requestId || 0) + 1;
+            report.textContent = '正在读取诊断…';
+            copy.disabled = true;
+            const ref = diagnosticRef(channel.url);
+            let data = null;
+            if (ref) {
+                try {
+                    const response = await fetch(API_PREFIX + '/api/playback-diagnostics?ref=' + encodeURIComponent(ref), { cache: 'no-store' });
+                    const result = await response.json();
+                    data = result.success ? result.data : undefined;
+                } catch { data = undefined; }
+            }
+            if (request !== panel.requestId || channel !== currentChannelDetail || !panel.isConnected) return;
+            const dialog = document.getElementById('inlinePlayer');
+            const url = browserPlaybackUrl(channel.url.replace(/\$\{replace\}/g, inlinePlayerBaseUrl()));
+            const preview = dialog.dataset.url === url ? dialog.preview : null;
+            report.textContent = diagnosticReport(document.getElementById('versionText').textContent.trim(), data, preview);
+            copy.disabled = false;
+        }
+
+        function previewFailure(text) {
+            const status = /\bHTTP\s+([45]\d\d)\b/i.exec(text);
+            if (status) return 'HTTP ' + status[1];
+            if (/不支持|unsupported/i.test(text)) return '浏览器不支持此格式';
+            if (/timeout|超时/i.test(text)) return '请求超时';
+            if (/manifest|清单/i.test(text)) return '清单加载或解析失败';
+            return '网页播放失败';
         }
 
         // ===== 同名线路 =====
@@ -15472,14 +15729,14 @@ if(success){
                             <dt>配对状态</dt>
                             <dd>
                                 <div class="channel-detail-badges">
-                                    <span class="channel-detail-badge${channel.epgMatched ? '' : ' is-muted'}">${channel.epgMatched ? '节目单已匹配' + (channel.epgName ? ' · ' + escapeHtml(channel.epgName) : '') : '未匹配节目单'}</span>
+                                    <span class="channel-detail-badge${channel.epgMatched ? '' : ' is-muted'}">${channelEpgStatus(channel).label}${channel.epgName ? ' · ' + escapeHtml(channel.epgName) : ''}</span>
                                     <span class="channel-detail-badge">台标 · ${logoStatus}</span>
                                 </div>
-                                ${(channel.epgName && channel.epgName !== channel.name) ? `<p class="channel-detail-help">显示名「${escapeHtml(channel.name)}」已自动归一到「${escapeHtml(channel.epgName)}」匹配节目单，显示名本身不变。</p>` : ''}
+                                ${channelEpgSummary(channel)}
                             </dd>
                         </div>
                     </dl>
-                    ${!channel.epgMatched && !readOnly ? `
+                    ${!channel.epgMatched && !readOnly && !channel.epgName ? `
                         <div class="channel-detail-note">
                             <p>节目单未匹配时，可以设置别名归一到正确的频道名。使用外部 EPG 源时，保存后请到「设置 → EPG 聚合」点击「立即刷新并应用」。</p>
                             <div class="channel-detail-field">
@@ -16066,6 +16323,8 @@ if(success){
         }
         // 咪咕与山东齐鲁入口会 302 到没有 CORS 许可的 CDN，浏览器无法读取清单；宁波的清单中继下发的分片
         // 在官方 CDN 上，跨域许可写死成官网域名、还拒绝别家来源头，网页同样读不到。
+        // 河南、海南、广州台的 302 指向 http 地址（播放器不跟 http 跳 https，见各模块 api.js），后台经 https
+        // 反代打开时浏览器会按混合内容拦掉，网页也走全代理。
         // 仅网页播放改走现有全代理；保留密码/账号前缀和回看参数，其他来源及外部播放器地址不改。
         function browserPlaybackUrl(rawUrl, pageUrl = window.location.href) {
             try {
@@ -16081,7 +16340,7 @@ if(success){
                     url.pathname = radio[1] + radio[2] + (radio[2].startsWith('radio-ner-') ? '.aac' : '.mp3');
                     return url.href;
                 }
-                const match = url.pathname.match(/^(.*\/)(\d+|iqilu-[a-z0-9]{2,12}|ningbo-[a-z]{2,12})(?:\.m3u8)?$/);
+                const match = url.pathname.match(/^(.*\/)(\d+|iqilu-[a-z0-9]{2,12}|ningbo-[a-z]{2,12}|hntv-\d{1,4}|hnntv-\d{1,3}|gztv-300[1-3])(?:\.m3u8)?$/);
                 if (!match) return rawUrl;
                 let prefix = match[1];
                 if (prefix.endsWith('/proxy/')) return rawUrl;
@@ -16148,6 +16407,13 @@ if(success){
             });
         }
         function inlinePlayerStatus(text, bad) {
+            if (bad) {
+                const dialog = document.getElementById('inlinePlayer');
+                if (dialog.open && dialog.preview) {
+                    dialog.preview.failed = previewFailure(text);
+                    dialog.preview.failedAt = Date.now();
+                }
+            }
             const el = document.getElementById('inlinePlayerStatus');
             if (!el) return;
             el.textContent = text || '';
@@ -16197,6 +16463,7 @@ if(success){
             closeInlinePlayer();
             const session = inlinePlayerSession;
             dialog.dataset.url = url;
+            dialog.preview = {};
             const art = document.getElementById('inlineChannelArt');
             art.querySelector('span').textContent = name || '频道';
             if (logo) art.querySelector('img').src = String(logo).replace(/\$\{replace\}/g, inlinePlayerBaseUrl());
@@ -16210,7 +16477,7 @@ if(success){
                     if (session !== inlinePlayerSession) return;
                     if (!mpegts.getFeatureList().mseLivePlayback) throw new Error('当前浏览器不支持 FLV 直播，请复制地址用播放器打开');
                     const engine = mpegts.createPlayer({ type: 'flv', isLive: true, url }, { enableWorker: false, lazyLoad: false });
-                    engine.on(mpegts.Events.ERROR, (type, detail) => inlinePlayerStatus(`播放失败：${detail || type}，可尝试「新窗口打开」，或复制地址用播放器打开`, true));
+                    engine.on(mpegts.Events.ERROR, (type, detail) => session === inlinePlayerSession && inlinePlayerStatus(`播放失败：${detail || type}，可尝试「新窗口打开」，或复制地址用播放器打开`, true));
                     engine.attachMediaElement(video);
                     engine.load();
                     inlinePlayerCleanup = () => { engine.pause(); engine.unload(); engine.detachMediaElement(); engine.destroy(); };
@@ -16243,7 +16510,7 @@ if(success){
                         hls.loadSource(playUrl);
                         hls.attachMedia(video);
                         hls.on(Hls.Events.ERROR, (event, data) => {
-                            if (!data.fatal) return;
+                            if (session !== inlinePlayerSession || !data.fatal) return;
                             if (data.type === Hls.ErrorTypes.MEDIA_ERROR) { hls.recoverMediaError(); return; }
                             const reason = hlsServerReason(data) || inlineForwardReason;
                             if (reason) { inlinePlayerStatus(`播放失败：${reason}`, true); return; }
@@ -16259,7 +16526,7 @@ if(success){
                 }
                 video.play().catch(() => {});
             } catch (e) {
-                inlinePlayerStatus(e.message || String(e), true);
+                if (session === inlinePlayerSession) inlinePlayerStatus(e.message || String(e), true);
             }
         }
         function playInlineById(channelId) {
@@ -16282,9 +16549,20 @@ if(success){
             }
             video.addEventListener('loadeddata', updateChannelArt);
             video.addEventListener('resize', updateChannelArt);
-            dialog.addEventListener('close', () => { if (!dialog.open) closeInlinePlayer(); });            // Esc 关闭时也要释放播放器
+            dialog.addEventListener('close', () => {
+                if (dialog.open) return;
+                closeInlinePlayer(); // Esc 关闭时也要释放播放器
+                const panel = document.querySelector('.playback-diagnostics[open]');
+                if (panel) loadPlaybackDiagnostics(panel);
+            });
             dialog.addEventListener('click', e => { if (e.target === dialog) closeInlinePlayer(); }); // 点遮罩关闭
-            video.addEventListener('playing', () => inlinePlayerStatus(''));
+            const recordSize = () => {
+                if (!dialog.open || !dialog.preview || !video.videoWidth || !video.videoHeight) return;
+                dialog.preview.size = video.videoWidth + ' × ' + video.videoHeight;
+                dialog.preview.time = Date.now();
+            };
+            video.addEventListener('resize', recordSize);
+            video.addEventListener('playing', () => { recordSize(); inlinePlayerStatus(''); });
             video.addEventListener('error', async () => {
                 if (!dialog.open || inlinePlayerCleanup || !video.error) return;
                 const session = inlinePlayerSession;

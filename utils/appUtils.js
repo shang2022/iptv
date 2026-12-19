@@ -1,5 +1,5 @@
 import externalSourceManager from "./externalSources.js";
-import { proxyRefFor } from "./customSourceProxy.js";
+import { proxyRefFor, serverRelayRef } from "./customSourceProxy.js";
 import { readFileSync } from "./fileUtil.js";
 import { dataPath } from "./paths.js";
 import { host, pass, enableTvgNormalize, enableDisplayNameUnify } from "../config.js";
@@ -11,12 +11,12 @@ import { hasSourceFallbackGroups } from "./sourceGroupFallback.js";
 import { resolverFor, listModules, hasModule } from "../extractors/registry.js";
 import { getExtractorManager, getModuleConfig } from "./extractorManager.js";
 import { collectOptsUntilUrl, omitPlayerOnlyOpts } from "./channelOpts.js";
-import { normalizeCatchupParams, toShiftCatchupPlaylist } from "./channelCatchup.js";
+import { HEADER_CATCHUP, normalizeCatchupParams, renderCatchupAttrs, toShiftCatchupPlaylist } from "./channelCatchup.js";
 import { fetchUpstreamResponse } from "./hlsProxy.js";
 import { checkModuleBurst } from "./clientScanGuard.js";
 import { isLanHostHeader, proxiedPublicBase } from "./publicOrigin.js";
 import miguDanmaku from "../extractors/migu/danmaku.js";
-import { markFengshowsLiveUrls } from "../extractors/fengshows/channels.js";
+import { CHANNELS as phoenixChannels, channelRef, markFengshowsLiveUrls, replayRef, REPLAY_DAYS } from "../extractors/fengshows/channels.js";
 
 /**
  * 清空各模块的解析缓存。
@@ -184,29 +184,69 @@ function radioModeUrl(channel, mode) {
   return channel.url
 }
 
-// 只改广播的媒体地址；电视条目、原始顺序、播放器选项按原样保留。
+// 全代理版（relay=2，issue #271）里用户自己加的源的电视频道：原地址、或「经网络代理转发」/最高画质起播
+// 写下的 /proxy|relay/cp-… 入口，一律换成 /proxy/cs-…，由服务器取清单、转发分片（customSourceProxy.js 文件头）。
+// 内置精选频道、局域网、非 HTTP、FLV 对不上名单，照旧原样输出。
+function relayCustomTvUrl(channel) {
+  const own = channel.url.match(/^\$\{replace\}\/(?:proxy|relay)\/(cp-[0-9a-f]{16})\.m3u8$/)?.[1]
+  if (own) return '${replace}/proxy/' + serverRelayRef(own) + '.m3u8'
+  if (!/^https?:\/\//i.test(channel.url)) return channel.url
+  const ref = externalSourceManager.serverRelayChannelRef(channel.sourceIds, channel.name, channel.url)
+  return ref ? '${replace}/proxy/' + serverRelayRef(ref) + '.m3u8' : channel.url
+}
+
+// 兼容版、全代理版的广播媒体地址，以及全代理版里自定义源电视频道的地址；其余条目、原始顺序、播放器选项按原样保留。
 // identity-url 让配置档仍用原频道 ID 做移动、重命名和排序，分发前会统一移除。
-function rewriteRadioPlaylistUrls(content, mode) {
-  if (!content.includes(' radio="true"')) return content
+function rewriteCustomPlaylistUrls(content, mode) {
+  const relayTv = String(mode) === '2'
+  if (!relayTv && !content.includes(' radio="true"')) return content
   const lines = content.split('\n')
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    if (!line.startsWith('#EXTINF:') || !line.includes(' radio="true"')) continue
+    if (!line.startsWith('#EXTINF:')) continue
+    if (!relayTv && !line.includes(' radio="true"')) continue
     const name = extinfName(line)
     const attrs = line.slice(0, line.length - name.length)
-    if (!attrs.includes(' radio="true"')) continue
+    const radio = attrs.includes(' radio="true"')
+    if (!radio && !relayTv) continue
+    const sourceIds = attrs.match(/ source-ids="([^"]*)"/)?.[1].split(';') || []
+    // 电视频道只看用户自己的源（ext:）；咪咕、模块的行在下面 interfaceStr 的 relay 段处理
+    if (!radio && !sourceIds.some(id => id.startsWith('ext:'))) continue
     const { urlIndex } = collectOptsUntilUrl(lines, i)
     if (urlIndex < 0) continue
     const url = lines[urlIndex].trim()
-    const sourceIds = attrs.match(/ source-ids="([^"]*)"/)?.[1].split(';') || []
-    const next = radioModeUrl({ url, name: name.trim(), sourceIds }, mode)
+    const channel = { url, name: name.trim(), sourceIds }
+    const next = radio ? radioModeUrl(channel, mode) : relayCustomTvUrl(channel)
     if (next !== url) {
-      if (!attrs.includes(' identity-url="')) {
-        lines[i] = line.replace(/^(#EXTINF:[^\s,]+)/, '$1 identity-url="' + encodeURIComponent(url) + '"')
+      let head = attrs
+      if (!head.includes(' identity-url="')) {
+        head = head.replace(/^(#EXTINF:[^\s,]+)/, '$1 identity-url="' + encodeURIComponent(url) + '"')
       }
+      // 本机入口不带 ?：& 开头的回看模板改成 ? 开头，参数到了解析器再按原地址接回（同 catchupForProxyEntry）
+      if (!radio) head = head.replace(' catchup-source="&', ' catchup-source="?')
+      lines[i] = head + name
       lines[urlIndex] = next
     }
     i = urlIndex
+  }
+  return lines.join('\n')
+}
+
+// 直播是 FLV，回看是 HLS。仅在最终分发时为本机凤凰台构造同源完整模板，
+// 不让外部源的模板携带访问前缀。兼顾升级前 catchup="none" 的缓存与配置档重排。
+function phoenixCatchup(content, shift) {
+  if (!content.includes('${replace}/fengshows-')) return content
+  const lines = content.split('\n')
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].startsWith('${replace}/fengshows-') || !lines[i - 1].startsWith('#EXTINF:')) continue
+    const channel = phoenixChannels.find(c => lines[i].trim() === '${replace}/' + channelRef(c) + '?live=1')
+    if (!channel) continue
+    const attrs = renderCatchupAttrs({ catchup: shift ? 'shift' : 'default', catchupDays: REPLAY_DAYS })
+    // sanitizeCatchup 禁止模板里出现 ${replace}，这里的路径完全由内置频道表生成。
+    const source = shift ? '' : ' catchup-source="${replace}/proxy/' + replayRef(channel) + '.m3u8' + HEADER_CATCHUP.catchupSource + '"'
+    const name = extinfName(lines[i - 1])
+    const head = lines[i - 1].slice(0, -name.length).replace(/ catchup(?:-source|-days)?="[^"]*"/g, '')
+    lines[i - 1] = head.replace(/^(#EXTINF:[^\s,]+)/, first => first + attrs + source) + name
   }
   return lines.join('\n')
 }
@@ -218,6 +258,9 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
     contentType: 'text/plain;charset=UTF-8'
   }
   const radioMode = url !== '/txt' && url !== '/playback.xml' && ['1', '2'].includes(String(relay))
+  // 兼容版、全代理版的 TXT 改从 M3U 总表生成：interfaceTXT.txt 没有源归属和广播标记，
+  // 认不出哪些是自己加的源、哪些是广播，下面的改写就漏了它们（#271 只修了 M3U）
+  const txtFromM3u = url === '/txt' && ['1', '2'].includes(String(relay))
   let fileName = dataPath("interface.txt")
   switch (url) {
     case "/playback.xml":
@@ -226,7 +269,7 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
       break;
 
     case "/txt":
-      fileName = dataPath("interfaceTXT.txt")
+      if (!txtFromM3u) fileName = dataPath("interfaceTXT.txt")
       break;
 
     case "/m3u":
@@ -246,7 +289,10 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
     result.content = readFileSync(fileName)
     if (url !== "/txt" && url !== "/playback.xml") {
       result.content = markFengshowsLiveUrls(String(result.content))
-      if (radioMode) result.content = rewriteRadioPlaylistUrls(result.content, relay)
+      if (radioMode) result.content = rewriteCustomPlaylistUrls(result.content, relay)
+    } else if (txtFromM3u) {
+      // 凤凰台的 ?live=1 只给 M3U（TiviMate 按后缀认片），TXT 不加
+      result.content = rewriteCustomPlaylistUrls(String(result.content), relay)
     }
   } catch (error) {
     printRed("文件获取失败")
@@ -258,6 +304,7 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
   }
   
   // 对于播放列表，应用用户配置
+  let txtBuilt = false
   if (url === "/" || url === "/m3u" || url === "/interface.m3u" || url === "/interface.txt" || url === "/txt") {
     try {
       const config = readConfig(profile)
@@ -287,14 +334,19 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
         getNameSuffixRules().length > 0 ||       // 去掉名称后缀：同为全局规则
         hasSourceFallbackGroups())) {
         printGrey("应用播放列表自定义配置")
-        const groups = parseInterfaceTxt({ forTxt: url === "/txt", content: radioMode ? result.content : undefined })
+        const groups = parseInterfaceTxt({ forTxt: url === "/txt", content: url === "/txt" && !txtFromM3u ? undefined : result.content, withStatus: false })
         const configuredGroups = applyConfig(groups, config)
         result.content = url === "/txt" ? generateTxt(configuredGroups) : generateM3u8(configuredGroups)
+        txtBuilt = txtFromM3u
       }
     } catch (error) {
       printYellow(`应用配置失败，使用原始播放列表: ${error.message}`)
       // 失败时继续使用原始content
     }
+  }
+  // 从 M3U 总表读进来的 TXT 没走上面的配置（或配置失败），手上还是 M3U，转成 TXT 再发
+  if (txtFromM3u && !txtBuilt) {
+    result.content = generateTxt(parseInterfaceTxt({ forTxt: true, content: `${result.content}`, withStatus: false }))
   }
 
   // 生成频道 URL 前缀（根据访问来源自动适配，内网/外网互不影响）
@@ -346,7 +398,8 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
   // 兼容版订阅（?relay=1，issue #98）：频道地址改为 /relay/<pid> 清单直出路径，
   // 供不跟随 302 跳转的播放器（极空间极影视、部分老电视盒）使用；
   // ?relay=2 为全代理版：频道地址改为 /proxy/<pid>，连分片也经服务器转发。
-  // 只匹配「${replace}/纯数字」的咪咕频道地址；x-tvg-url 的 playback.xml、外部源直链不受影响。
+  // 只匹配「${replace}/纯数字」的咪咕频道地址；x-tvg-url 的 playback.xml 不受影响。
+  // 用户自己加的源的直链在读文件时已由 rewriteCustomPlaylistUrls 处理（全代理版改成 /proxy/cs-…，兼容版不动）。
   // 用路径前缀而非 query 参数：m3u 头的 catchup-source 以 "?" 开头直接拼在频道地址后，
   // query 方案会拼出双问号破坏回看，路径方案天然兼容。
   // relay=2（全代理版）再进一步：清单里的分片地址也改回本机，由服务器转发——
@@ -383,6 +436,8 @@ function interfaceStr(url, headers, urlUserId, urlToken, profile, accessPrefix, 
   // 咪咕模板换成 SIPTV 式 shift + 天数，播放器拼回来的 Unix 时间戳由 channel() 换成北京时间。
   // 第三方订阅自带的模板、none 不动；默认订阅不受影响。
   if (url !== '/txt' && catchupMode === 'shift') result.content = toShiftCatchupPlaylist(result.content)
+
+  if (url !== '/txt') result.content = phoenixCatchup(result.content, catchupMode === 'shift')
 
   // 剥离内部属性 source-ids（源归属）与 identity-url（频道身份）后再输出给播放器：
   // 覆盖两条路径——原始 interface.txt 直出 与 applyConfig 重生成（generateM3u8 不写该属性，正则兜底无副作用）
@@ -499,7 +554,7 @@ async function channel(url, urlUserId, urlToken, client, request = {}) {
   // 添加回放参数。必须是裸字符串拼接——统一用 new URL()/URLSearchParams 构造
   // 会把 puData / ddCalcu 里的原始字符重新编码，签名当场失效。
   // 拼之前先整理（issue #265）：没展开的模板丢掉、Unix 时间戳换成北京时间 playbackbegin/playbackend
-  if (params != "" && module.capabilities?.catchup !== false) {
+  if (params != "" && module.capabilities?.catchup == null) {
     const catchup = normalizeCatchupParams(params)
     if (catchup.dropped.length > 0) {
       printYellow(`回看参数 ${catchup.dropped.join('、')} 是没展开的模板，播放器不认这种写法，按直播播放；`

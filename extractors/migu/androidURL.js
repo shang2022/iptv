@@ -49,10 +49,10 @@ function miguFetchFail(respData) {
   return { url: "", rateType: 0, content: { message, raw: respData } }
 }
 
-// playurl 各档位的文案，只用于日志。与 extractors/migu/index.js 的画质选项一致；
+// playurl 各档位的文案，用于日志和播放诊断。与 extractors/migu/index.js 的画质选项一致；
 // 咪咕回应里出现的档位以外的数字兜底按数字打印。
 const RATE_LABELS = { 1: '流畅', 2: '标清 540P', 3: '高清 720P', 4: '蓝光 1080P', 7: '原画', 8: '超清4K (投屏专享)', 9: '4K 臻享超高清' }
-function rateLabel(rt) { return RATE_LABELS[rt] || `档位 ${rt}` }
+export function rateLabel(rt) { return RATE_LABELS[rt] || `档位 ${rt}` }
 
 // 把咪咕拒绝时的原话带进日志。此前拒绝一律打「该账号没有会员」，可用户明明有会员、
 // 只是档位不含所请求的画质 / 终端权益，被这句话带着去纠结账号本身（issue #117）。
@@ -121,12 +121,45 @@ function sendsAccount(userId, token, rateType) {
   return rateType != 2 && userId != "" && token != ""
 }
 
+// 2026-12-15 实测：带 appCode 会被拒，默认沿用 CCTV5 / CCTV5+ 的无 appCode 请求。
+// 只记确实拿到地址的旧方式，跨过一次 3 小时的播放地址缓存。键不含账号或 Token。
+const appCodeUntil = new Map()
+const APP_CODE_TTL = 6 * 60 * 60 * 1000
+
+function createPlayurlRequest(pid, headers, doFetch) {
+  const baseKey = `${pid}:${headers.AppVersion}:${headers.UserId ? 'login' : 'guest'}`
+  let switchedKey
+  let switchedMode
+
+  // 整次取流（含会员降档、投屏）最多额外请求一次。只换请求头，保留原签名和账号。
+  return async (url, cast = false) => {
+    // 降档沿用刚切换的方式。投屏和手机端分别记忆，避免投屏的结果影响普通播放。
+    const key = cast ? baseKey + ':cast' : baseKey
+    let useAppCode = switchedKey === key ? switchedMode : appCodeUntil.get(key) > Date.now()
+    const send = () => doFetch(url, {
+      headers: useAppCode ? { ...headers, appCode: 'miguvideo_default_android' } : headers,
+    })
+    let resp = await send()
+    if (!switchedKey && resp?.rid === 'BLACK_APP_OR_TERMINAL') {
+      if (useAppCode) appCodeUntil.delete(key)
+      useAppCode = !useAppCode
+      switchedKey = key
+      switchedMode = useAppCode
+      printDebug(`咪咕 ${pid} 返回 BLACK_APP_OR_TERMINAL，改为${useAppCode ? '携带' : '省略'} appCode 重试一次`)
+      resp = await send()
+    }
+    if (switchedKey === key && useAppCode && resp?.body?.urlInfo?.url && (!resp.rid || resp.rid === 'SUCCESS')) {
+      appCodeUntil.set(key, Date.now() + APP_CODE_TTL)
+      if (appCodeUntil.size > 512) appCodeUntil.delete(appCodeUntil.keys().next().value)
+    }
+    return resp
+  }
+}
+
 async function getAndroidURL(userId, token, pid, rateType, opts = {}) {
   ({ userId, token } = cleanAccount(userId, token))
   const useHDR = opts.enableHDR ?? enableHDR
   const useH265 = opts.enableH265 ?? enableH265
-  // 可注入的请求函数，只给回归测试用（scripts/test-migu-4k-fallback.mjs）
-  const doFetch = opts.fetchUrl ?? fetchUrl
 
   if (rateType <= 1) {
     return {
@@ -138,21 +171,17 @@ async function getAndroidURL(userId, token, pid, rateType, opts = {}) {
   // 获取url
   const timestramp = Date.now()
   const appVersion = "26000370"
-  let headers = {
+  const headers = {
     AppVersion: 2600037000,
     TerminalId: "android",
     "X-UP-CLIENT-CHANNEL-ID": "2600037000-99000-200300220100002",
-  }
-  // cctv5和5+开启flv后不能回放
-  if (pid != "641886683" && pid != "641886773") {
-    headers["appCode"] = "miguvideo_default_android"
   }
 
   if (sendsAccount(userId, token, rateType)) {
     headers.UserId = userId
     headers.UserToken = token
   }
-  // console.log(headers)
+  const request = createPlayurlRequest(pid, headers, opts.fetchUrl ?? fetchUrl)
   const str = timestramp + pid + appVersion
   const md5 = getStringMD5(str)
   const result = getSaltAndSign(md5)
@@ -167,14 +196,13 @@ async function getAndroidURL(userId, token, pid, rateType, opts = {}) {
   }
   // 请求
   const baseURL = "https://play.miguvideo.com/playurl/v1/play/playurl"
-  const requestPlayurl = async (rt, extra = "") => {
+  const requestPlayurl = async (rt, cast = false) => {
+    const extra = cast ? "&ott=true&ottPrior=mp4" : ""
     const params = "?sign=" + result.sign + "&rateType=" + rt
       + "&contId=" + pid + "&timestamp=" + timestramp + "&salt=" + result.salt
       + "&flvEnable=true&super4k=true" + enableH265Str + enableHDRStr + extra
     printDebug(`请求链接: ${baseURL + params}`)
-    const resp = await doFetch(baseURL + params, {
-      headers: headers
-    })
+    const resp = await request(baseURL + params, cast)
     printDebug(resp)
     return resp
   }
@@ -192,7 +220,7 @@ async function getAndroidURL(userId, token, pid, rateType, opts = {}) {
     const cast = castTier(respData)
     if (cast) {
       const gotDesc = respData.body.urlInfo.rateDesc || rateLabel(parseInt(respData.body.urlInfo.rateType))
-      const castResp = await requestPlayurl(cast.rateType, "&ott=true&ottPrior=mp4")
+      const castResp = await requestPlayurl(cast.rateType, true)
       const verdict = castAccepted(castResp, cast)
       if (verdict.ok) respData = castResp
       else printDebug(`「${cast.rateDesc}」没拿到${verdict.why}，沿用 ${gotDesc}`)
@@ -252,16 +280,12 @@ async function getAndroidURL720p(pid, opts = {}) {
   const timestramp = Math.round(Date.now()).toString()
   const appVersion = "2600034600"
   const appVersionID = appVersion + "-99000-201600010010028"
-  let headers = {
+  const headers = {
     AppVersion: `${appVersion}`,
     TerminalId: "android",
     "X-UP-CLIENT-CHANNEL-ID": `${appVersionID}`,
   }
-  // cctv5和5+开启flv后不能回放
-  if (pid != "641886683" && pid != "641886773") {
-    headers["appCode"] = "miguvideo_default_android"
-  }
-  // console.log(headers)
+  const request = createPlayurlRequest(pid, headers, opts.fetchUrl ?? fetchUrl)
   const str = timestramp + pid + appVersion.substring(0, 8)
   const md5 = getStringMD5(str)
 
@@ -284,9 +308,7 @@ async function getAndroidURL720p(pid, opts = {}) {
     + "&contId=" + pid + "&timestamp=" + timestramp + "&salt=" + salt
     + "&flvEnable=true&super4k=true" + enableH265Str + enableHDRStr
   printDebug(`请求链接: ${baseURL + params}`)
-  const respData = await fetchUrl(baseURL + params, {
-    headers: headers
-  })
+  const respData = await request(baseURL + params)
 
   printDebug(respData)
   // console.dir(respData, { depth: null })

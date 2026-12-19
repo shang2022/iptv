@@ -9,6 +9,16 @@ const DAY_MS = 24 * 60 * 60 * 1000
 
 const pad = n => String(n).padStart(2, '0')
 
+// XMLTV 时间 'YYYYMMDDHHmmss +HHMM' → 毫秒时间戳；不带时区按规范当 UTC，解不出返回 NaN
+export function parseXmltvTime(value) {
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\s*(?:([+-])(\d{2})(\d{2}))?/.exec(String(value ?? '').trim())
+  if (!m) return NaN
+  const [, y, mo, d, h, mi, s, sign, oh, om] = m
+  const utc = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s))
+  const offset = sign ? (sign === '-' ? -1 : 1) * (Number(oh) * 60 + Number(om)) * 60 * 1000 : 0
+  return utc - offset
+}
+
 // XML 实体转义（写出 channel id / display-name / 节目名时用）
 export function escapeXml(s) {
   return String(s)
@@ -51,11 +61,23 @@ export function channelXml(id, programmes) {
  * 按提供者声明的天数取一个频道的节目，合并、去重、按开始时间排好。
  * 单天失败不连累其它天；所有天都失败才抛，由调用方计数。
  */
-export async function providerProgrammes(provider, key, { now = Date.now(), fetchImpl, timeoutMs } = {}) {
+export async function providerProgrammes(provider, key, { now = Date.now(), fetchImpl, timeoutMs, history } = {}) {
   const days = shanghaiDays(now, provider.days || 1)
-  const settled = await Promise.allSettled(days.map(day => provider.programmes(key, day, { fetchImpl, timeoutMs })))
+  const getDay = day => provider.programmes(key, day, { fetchImpl, timeoutMs })
+  const settled = await Promise.allSettled(days.map(getDay))
   const failed = settled.filter(result => result.status === 'rejected')
   if (failed.length === settled.length) throw failed[0].reason
+  // 跟咪咕一样，历史记录不能独自占住整台，今天有表才补往日。按日串行补缺，避免突发请求。
+  if (provider.pastDays && settled[0].value?.length) {
+    const cutoff = Number(now) - provider.pastDays * DAY_MS
+    const past = await mapSettled(shanghaiDays(cutoff, provider.pastDays), 1, async day => {
+      const cached = history?.get(key, day)
+      const rows = cached || await getDay(day)
+      if (!cached) history?.set(key, day, rows)
+      return rows.filter(item => item.start >= cutoff)
+    })
+    settled.push(...past)
+  }
   const seen = new Set()
   return settled
     .flatMap(result => (result.status === 'fulfilled' ? result.value : []))
